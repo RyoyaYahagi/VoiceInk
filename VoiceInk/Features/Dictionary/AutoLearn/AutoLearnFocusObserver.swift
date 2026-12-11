@@ -80,6 +80,11 @@ final class AutoLearnFocusObserver: @unchecked Sendable {
         }
 
         if let runLoop {
+            // Queue the stop on the run loop so a stop arriving just before
+            // entry still exits immediately without periodic polling.
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) {
+                CFRunLoopStop(runLoop)
+            }
             CFRunLoopStop(runLoop)
             CFRunLoopWakeUp(runLoop)
         }
@@ -152,12 +157,9 @@ final class AutoLearnFocusObserver: @unchecked Sendable {
                 return
             }
 
-            // Bounded slices catch `stop()` calls that arrive just before the
-            // run loop starts and would otherwise be lost.
-            var isRunning = true
-            while isRunning {
-                CFRunLoopRunInMode(.defaultMode, 0.25, true)
-                isRunning = withLock { state.shouldRun && state.generation == generation }
+            while withLock({ state.shouldRun && state.generation == generation }) {
+                let result = CFRunLoopRunInMode(.defaultMode, .greatestFiniteMagnitude, false)
+                if result == .finished { break }
             }
 
             CFRunLoopRemoveSource(runLoop, source, .defaultMode)

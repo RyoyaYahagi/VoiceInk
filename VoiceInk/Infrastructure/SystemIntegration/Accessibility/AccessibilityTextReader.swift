@@ -106,9 +106,11 @@ final class AccessibilityTextReader {
                 selectedEditableElement: { self.selectedEditableElement(in: $0, processID: processID) }
             )
             for candidate in candidates {
-                let editable = resolver.resolve(in: candidate.element) ?? resolver.resolve(fromFocus: candidate.element) {
+                // Walking up from focus takes at most 8 parent hops, whereas
+                // breadth-first traversal can inspect up to 64 descendants.
+                let editable = resolver.resolve(fromFocus: candidate.element) {
                     self.copyElement(kAXParentAttribute as CFString, from: $0)
-                }
+                } ?? resolver.resolve(in: candidate.element)
                 guard let editable else { continue }
                 readings = makeReadings(from: editable, appElement: appElement, focusSource: "web-selection")
                 if !readings.isEmpty { break }
@@ -162,8 +164,43 @@ final class AccessibilityTextReader {
     }
 
     func textValue(from element: AXUIElement) -> AccessibilityTextValue? {
-        let attributes = attributeNames(of: element)
         let parameterizedAttributes = parameterizedAttributeNames(of: element)
+        if let nativeValue = nativeTextValue(
+            from: element,
+            parameterizedAttributes: parameterizedAttributes
+        ) {
+            return nativeValue
+        }
+        guard let markerSnapshot = markerSnapshot(
+            from: element,
+            parameterizedAttributes: parameterizedAttributes
+        ) else {
+            return nil
+        }
+        return AccessibilityTextValue(text: markerSnapshot.text, source: "text-markers")
+    }
+
+    func markerReading(for reading: AccessibilityTextReading) -> AccessibilityTextReading? {
+        guard let fallback = markerReading(
+            from: reading.targetElement,
+            appElement: reading.appElement,
+            focusSource: reading.focusSource
+        ) else {
+            return nil
+        }
+        if reading.selection == fallback.selection,
+            reading.fieldText.utf16.elementsEqual(fallback.fieldText.utf16)
+        {
+            return nil
+        }
+        return fallback
+    }
+
+    private func nativeTextValue(
+        from element: AXUIElement,
+        parameterizedAttributes: Set<String>
+    ) -> AccessibilityTextValue? {
+        let attributes = attributeNames(of: element)
 
         if parameterizedAttributes.contains(kAXStringForRangeParameterizedAttribute as String),
             attributes.contains(kAXNumberOfCharactersAttribute as String),
@@ -182,8 +219,7 @@ final class AccessibilityTextReader {
         guard let value = copyString(kAXValueAttribute as CFString, from: element),
             value.utf16.count <= Self.maximumFieldUTF16Length
         else {
-            guard let markerSnapshot = markerSnapshot(from: element) else { return nil }
-            return AccessibilityTextValue(text: markerSnapshot.text, source: "text-markers")
+            return nil
         }
         return AccessibilityTextValue(text: value, source: "value")
     }
@@ -194,8 +230,13 @@ final class AccessibilityTextReader {
         focusSource: String
     ) -> [AccessibilityTextReading] {
         var result: [AccessibilityTextReading] = []
+        let parameterizedAttributes = parameterizedAttributeNames(of: element)
+        var hasCompleteNativeReading = false
 
-        if let textValue = textValue(from: element) {
+        if let textValue = nativeTextValue(
+            from: element,
+            parameterizedAttributes: parameterizedAttributes
+        ) {
             let reportedSelection = copyRange(
                 kAXSelectedTextRangeAttribute as CFString,
                 from: element
@@ -213,13 +254,19 @@ final class AccessibilityTextReader {
                     focusSource: focusSource
                 )
             )
+            hasCompleteNativeReading = !textValue.text.isEmpty && selection != nil
         }
 
-        if let markerReading = markerReading(
-            from: element,
-            appElement: appElement,
-            focusSource: focusSource
-        ) {
+        // Defer expensive marker IPC when native text and selection are already
+        // available; callers fall back to `markerReading(for:)` only if matching fails.
+        if !hasCompleteNativeReading,
+            let markerReading = markerReading(
+                from: element,
+                appElement: appElement,
+                focusSource: focusSource,
+                parameterizedAttributes: parameterizedAttributes
+            )
+        {
             let isDuplicate = result.contains {
                 $0.selection == markerReading.selection
                     && $0.fieldText.utf16.elementsEqual(markerReading.fieldText.utf16)
@@ -235,9 +282,13 @@ final class AccessibilityTextReader {
     private func markerReading(
         from element: AXUIElement,
         appElement: AXUIElement,
-        focusSource: String
+        focusSource: String,
+        parameterizedAttributes: Set<String>? = nil
     ) -> AccessibilityTextReading? {
-        guard let snapshot = markerSnapshot(from: element) else { return nil }
+        guard let snapshot = markerSnapshot(
+            from: element,
+            parameterizedAttributes: parameterizedAttributes
+        ) else { return nil }
         return AccessibilityTextReading(
             appElement: appElement,
             targetElement: element,
@@ -248,8 +299,11 @@ final class AccessibilityTextReader {
         )
     }
 
-    private func markerSnapshot(from element: AXUIElement) -> MarkerSnapshot? {
-        let parameterizedAttributes = parameterizedAttributeNames(of: element)
+    private func markerSnapshot(
+        from element: AXUIElement,
+        parameterizedAttributes: Set<String>? = nil
+    ) -> MarkerSnapshot? {
+        let parameterizedAttributes = parameterizedAttributes ?? parameterizedAttributeNames(of: element)
         guard parameterizedAttributes.contains(Self.startMarkerForRangeAttribute as String),
             parameterizedAttributes.contains(Self.endMarkerForRangeAttribute as String),
             parameterizedAttributes.contains(Self.rangeForMarkersAttribute as String),
