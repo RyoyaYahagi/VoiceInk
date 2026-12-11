@@ -11,6 +11,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE_WAV = REPO_ROOT / "Tests" / "Fixtures" / "speech-gate-sample.wav"
 RUNNER_SCRIPT = REPO_ROOT / "Tests" / "run-recording-speech-gate-tests.sh"
 HARNESS_SWIFT = REPO_ROOT / "Tests" / "RecordingSpeechGateTests.swift"
+GATE_SWIFT = REPO_ROOT / "VoiceInk" / "Features" / "Recording" / "Streaming" / "RecordingSpeechGate.swift"
 
 
 class RecordingSpeechGateFixtureTests(unittest.TestCase):
@@ -45,6 +46,13 @@ class RecordingSpeechGateFixtureTests(unittest.TestCase):
     def test_swift_harness_guards_against_zero_frame_wav(self) -> None:
         text = HARNESS_SWIFT.read_text(encoding="utf-8")
         self.assertIn("file.length > 0", text)
+
+    def test_speech_gate_drains_preload_and_frees_context_before_exit(self) -> None:
+        gate_text = GATE_SWIFT.read_text(encoding="utf-8")
+        self.assertRegex(gate_text, r"static\s+func\s+shutdown\s*\(\s*\)\s+async")
+        self.assertIn("releaseContext()", gate_text)
+        harness_text = HARNESS_SWIFT.read_text(encoding="utf-8")
+        self.assertIn("await RecordingSpeechGate.shutdown()", harness_text)
 
 
 if __name__ == "__main__":
