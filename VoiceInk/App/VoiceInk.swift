@@ -25,7 +25,9 @@ struct VoiceInkApp: App {
     @StateObject private var licenseViewModel = LicenseViewModel.shared
     @StateObject private var activeWindowService = ActiveWindowService.shared
     @AppStorage(OnboardingSettings.completedV2Key) private var hasCompletedOnboardingV2 = false
+    #if !LOCAL_BUILD
     @AppStorage("enableAnnouncements") private var enableAnnouncements = true
+    #endif
     @State private var showMenuBarIcon = true
     @State private var didShowLaunchReminders = false
 
@@ -346,9 +348,12 @@ struct VoiceInkApp: App {
                         .environmentObject(enhancementService)
                         .modelContainer(container)
                         .onAppear {
-                            if enableAnnouncements {
-                                AnnouncementsService.shared.start()
-                            }
+                            #if !LOCAL_BUILD
+                                // 個人ビルドでは上流の告知エンドポイントへの 4 時間毎通信を止める。
+                                if enableAnnouncements {
+                                    AnnouncementsService.shared.start()
+                                }
+                            #endif
                             showLaunchRemindersIfNeeded()
 
                             GitHubStarPromptCoordinator.shared.scheduleIfNeeded(modelContainer: container)
@@ -382,7 +387,9 @@ struct VoiceInkApp: App {
                             }
                         )
                         .onDisappear {
-                            AnnouncementsService.shared.stop()
+                            #if !LOCAL_BUILD
+                                AnnouncementsService.shared.stop()
+                            #endif
                             whisperModelManager.unloadModel()
 
                             // Stop the automatic audio cleanup process

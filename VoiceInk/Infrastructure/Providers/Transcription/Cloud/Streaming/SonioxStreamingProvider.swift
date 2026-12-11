@@ -37,18 +37,10 @@ final class SonioxStreamingProvider: StreamingTranscriptionProvider {
             throw StreamingTranscriptionError.missingAPIKey
         }
         forwardingTask?.cancel()
-        let source = client.transcriptionEvents
-        let events = events
-        forwardingTask = Task {
-            for await event in source {
-                switch event {
-                case .sessionStarted: events.yield(.sessionStarted)
-                case .partial(let text): events.yield(.partial(text: text))
-                case .committed(let text): events.yield(.committed(text: text))
-                case .error(let message): events.yield(.error(StreamingTranscriptionError.serverError(message)))
-                }
-            }
-        }
+        forwardingTask = CloudStreamingProviderSupport.forwardEvents(
+            from: client.transcriptionEvents,
+            to: events
+        )
         do {
             try await client.connect(apiKey: key, model: "stt-rt-v6", language: language, customVocabulary: vocabulary)
         } catch {
@@ -97,16 +89,7 @@ final class SonioxStreamingProvider: StreamingTranscriptionProvider {
             }
         }
         if let llmError = error as? LLMKitError {
-            switch llmError {
-            case .missingAPIKey:
-                return StreamingTranscriptionError.missingAPIKey
-            case .httpError(_, let message):
-                return StreamingTranscriptionError.serverError(message)
-            case .networkError(let detail):
-                return StreamingTranscriptionError.connectionFailed(detail)
-            default:
-                return StreamingTranscriptionError.serverError(llmError.localizedDescription)
-            }
+            return CloudStreamingProviderSupport.mapLLMKitError(llmError)
         }
         if let urlError = error as? URLError, urlError.code != .cancelled {
             return StreamingTranscriptionError.connectionFailed(urlError.localizedDescription)

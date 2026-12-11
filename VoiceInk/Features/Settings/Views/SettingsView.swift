@@ -15,7 +15,9 @@ struct SettingsView: View {
     @ObservedObject private var mediaController = MediaController.shared
     @ObservedObject private var playbackController = PlaybackController.shared
     @AppStorage(OnboardingSettings.completedV2Key) private var hasCompletedOnboardingV2 = true
+    #if !LOCAL_BUILD
     @AppStorage("enableAnnouncements") private var enableAnnouncements = true
+    #endif
     @AppStorage("restoreClipboardAfterPaste") private var restoreClipboardAfterPaste = true
     @AppStorage("clipboardRestoreDelay") private var clipboardRestoreDelay = 2.0
     @AppStorage(SmartPunctuation.settingsKey) private var smartPunctuationEnabled = false
@@ -263,14 +265,17 @@ struct SettingsView: View {
                     ))
                     .help("Checks for updates in the background while VoiceInk is running.")
 
-                Toggle("Show Announcements", isOn: $enableAnnouncements)
-                    .onChange(of: enableAnnouncements) { _, newValue in
-                        if newValue {
-                            AnnouncementsService.shared.start()
-                        } else {
-                            AnnouncementsService.shared.stop()
+                #if !LOCAL_BUILD
+                    // 個人ビルドでは上流告知通信を停止しているため設定トグルも表示しない。
+                    Toggle("Show Announcements", isOn: $enableAnnouncements)
+                        .onChange(of: enableAnnouncements) { _, newValue in
+                            if newValue {
+                                AnnouncementsService.shared.start()
+                            } else {
+                                AnnouncementsService.shared.stop()
+                            }
                         }
-                    }
+                #endif
 
                 Button("Reset Onboarding") {
                     showResetOnboardingAlert = true
