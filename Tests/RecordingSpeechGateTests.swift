@@ -39,6 +39,7 @@ struct RecordingSpeechGateTests {
     }
 
     static func main() async throws {
+        RecordingSpeechGate.preload()
         let file = try AVAudioFile(forReading: URL(fileURLWithPath: CommandLine.arguments[1]))
         precondition(file.processingFormat.sampleRate == 16_000 && file.processingFormat.channelCount == 1)
         let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
@@ -56,6 +57,8 @@ struct RecordingSpeechGateTests {
         let noise = (0..<48_000).map { Float(($0 * 7919 % 2001) - 1000) / 1_000_000 }
         _ = try await run("quiet noise", data: pcm(noise), expected: false, sends: false)
         let speechBytes = try await run("speech", data: speech, expected: true, sends: true)
+        // Verify a preloaded gate following speech carries no RNN state.
+        _ = try await run("silence after speech", data: silence, expected: false, sends: false)
         _ = try await run("quiet speech", data: pcm(speechSamples.map { $0 * 0.1 }), expected: true, sends: true)
         let delayedBytes = try await run("speech after 3 seconds silence", data: silence + speech + silence, expected: true, sends: true)
         precondition(delayedBytes < speechBytes + 32_000, "Too much silence transmitted")

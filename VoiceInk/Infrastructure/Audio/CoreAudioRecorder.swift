@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 import Atomics
 import AudioToolbox
 import CoreAudio
@@ -47,16 +48,11 @@ final class CoreAudioRecorder: @unchecked Sendable {
     private var conversionBuffer: UnsafeMutablePointer<Int16>?
     private var conversionBufferSize: UInt32 = 0
 
-    // Audio metering. Store bit patterns so the render callback never locks.
+    // Store bit patterns atomically so UI meter reads never lock against audioProcessingQueue.
     private let averagePowerBits = ManagedAtomic<UInt32>(Float32(-160.0).bitPattern)
-    private let peakPowerBits = ManagedAtomic<UInt32>(Float32(-160.0).bitPattern)
 
     var averagePower: Float {
         Float32(bitPattern: averagePowerBits.load(ordering: .relaxed))
-    }
-
-    var peakPower: Float {
-        Float32(bitPattern: peakPowerBits.load(ordering: .relaxed))
     }
 
     // Pre-allocated render buffer (to avoid malloc in real-time callback)
@@ -794,7 +790,6 @@ final class CoreAudioRecorder: @unchecked Sendable {
 
     private func resetMeters() {
         averagePowerBits.store(Float32(-160.0).bitPattern, ordering: .relaxed)
-        peakPowerBits.store(Float32(-160.0).bitPattern, ordering: .relaxed)
     }
 
     // MARK: - Input Callback
@@ -874,9 +869,6 @@ final class CoreAudioRecorder: @unchecked Sendable {
             return status
         }
 
-        // Calculate audio meters from input buffer
-        calculateMeters(from: &bufferList, frameCount: inNumberFrames)
-
         enqueueInputBuffer(
             &bufferList,
             frameCount: inNumberFrames,
@@ -886,33 +878,22 @@ final class CoreAudioRecorder: @unchecked Sendable {
         return noErr
     }
 
-    private func calculateMeters(from bufferList: inout AudioBufferList, frameCount: UInt32) {
-        guard let data = bufferList.mBuffers.mData else { return }
-        guard frameCount > 0 else { return }
-
-        let samples = data.assumingMemoryBound(to: Float32.self)
-        let channelCount = Int(bufferList.mBuffers.mNumberChannels)
-        let totalSamples = Int(frameCount) * channelCount
-
+    // Computed off the AUHAL real-time thread so DSP metering never risks audio render deadlines.
+    private func calculateAveragePower(
+        from samples: UnsafePointer<Float32>,
+        frameCount: UInt32,
+        channelCount: UInt32
+    ) {
+        let totalSamples = Int(frameCount) * Int(channelCount)
         guard totalSamples > 0 else { return }
 
-        var sum: Float = 0.0
-        var peak: Float = 0.0
+        var meanSquare: Float = 0.0
+        vDSP_measqv(samples, 1, &meanSquare, vDSP_Length(totalSamples))
 
-        for i in 0..<totalSamples {
-            let sample = abs(samples[i])
-            sum += sample * sample
-            if sample > peak {
-                peak = sample
-            }
-        }
-
-        let rms = sqrt(sum / Float(totalSamples))
+        let rms = sqrt(meanSquare)
         let avgDb = 20.0 * log10(max(rms, 0.000001))
-        let peakDb = 20.0 * log10(max(peak, 0.000001))
 
         averagePowerBits.store(avgDb.bitPattern, ordering: .relaxed)
-        peakPowerBits.store(peakDb.bitPattern, ordering: .relaxed)
     }
 
     private func enqueueInputBuffer(
@@ -981,6 +962,11 @@ final class CoreAudioRecorder: @unchecked Sendable {
             }
 
             let slot = inputBufferSlots[Int(readIndex % UInt64(inputBufferSlots.count))]
+            calculateAveragePower(
+                from: slot.samples,
+                frameCount: slot.frameCount,
+                channelCount: slot.channelCount
+            )
             convertAndWriteToFile(
                 inputSamples: slot.samples,
                 frameCount: slot.frameCount,

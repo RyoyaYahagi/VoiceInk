@@ -23,7 +23,6 @@ class Recorder: NSObject, ObservableObject {
     private var playbackSessionID: UUID?
     private let smoothedValuesLock = NSLock()
     private var smoothedAverage: Float = 0
-    private var smoothedPeak: Float = 0
 
     /// Audio chunk callback for streaming. Can be updated while recording;
     /// changes are forwarded to the live CoreAudioRecorder.
@@ -191,12 +190,11 @@ class Recorder: NSObject, ObservableObject {
 
     func audioMeterSnapshot() -> AudioMeter {
         guard let recorder else {
-            return AudioMeter(averagePower: 0, peakPower: 0)
+            return AudioMeter(averagePower: 0)
         }
 
         // Sample audio levels (thread-safe read)
         let averagePower = recorder.averagePower
-        let peakPower = recorder.peakPower
 
         // Normalize values
         let minVisibleDb: Float = -60.0
@@ -211,23 +209,10 @@ class Recorder: NSObject, ObservableObject {
             normalizedAverage = (averagePower - minVisibleDb) / (maxVisibleDb - minVisibleDb)
         }
 
-        let normalizedPeak: Float
-        if peakPower < minVisibleDb {
-            normalizedPeak = 0.0
-        } else if peakPower >= maxVisibleDb {
-            normalizedPeak = 1.0
-        } else {
-            normalizedPeak = (peakPower - minVisibleDb) / (maxVisibleDb - minVisibleDb)
-        }
-
         // Apply EMA smoothing with thread-safe access
         smoothedValuesLock.lock()
         smoothedAverage = smoothedAverage * 0.6 + normalizedAverage * 0.4
-        smoothedPeak = smoothedPeak * 0.6 + normalizedPeak * 0.4
-        let audioMeter = AudioMeter(
-            averagePower: Double(smoothedAverage),
-            peakPower: Double(smoothedPeak)
-        )
+        let audioMeter = AudioMeter(averagePower: Double(smoothedAverage))
         smoothedValuesLock.unlock()
 
         return audioMeter
@@ -236,7 +221,6 @@ class Recorder: NSObject, ObservableObject {
     private func resetAudioMeter() {
         smoothedValuesLock.lock()
         smoothedAverage = 0
-        smoothedPeak = 0
         smoothedValuesLock.unlock()
     }
 
@@ -256,5 +240,4 @@ class Recorder: NSObject, ObservableObject {
 
 struct AudioMeter: Equatable {
     let averagePower: Double
-    let peakPower: Double
 }
