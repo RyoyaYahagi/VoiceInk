@@ -179,9 +179,6 @@ final class TranscriptionDelivery {
 
             if sendKey.isEnabled && pasteOutcome.result.didPostPasteCommand {
                 try? await Task.sleep(nanoseconds: 150_000_000)
-                if let generation = pasteOutcome.autoLearnGeneration {
-                    await AutoLearnService.shared.cancelForAutoSend(generation: generation)
-                }
                 CursorPaster.performSendKey(sendKey)
             }
         }
