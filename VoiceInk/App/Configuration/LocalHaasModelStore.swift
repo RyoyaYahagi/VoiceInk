@@ -23,6 +23,8 @@ enum LocalHaasError: LocalizedError {
 
 /// Serializes installation; downloaded bytes are never loaded as executable code.
 actor LocalHaasModelStore {
+    private static let maxVerificationConcurrency = 3
+
     let root: URL
     let files: [LocalHaasModelFile]
     private let session: URLSession
@@ -44,6 +46,56 @@ actor LocalHaasModelStore {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    private static func validateManifestFile(_ file: LocalHaasModelFile) throws {
+        guard !file.path.hasPrefix("/"), !file.path.split(separator: "/").contains(".."),
+            file.url.scheme == "https", file.size > 0
+        else { throw LocalHaasError.invalidDownload(file.path) }
+    }
+
+    private static func verifyFile(_ file: LocalHaasModelFile, root: URL) throws -> Bool {
+        let destination = root.appendingPathComponent(file.path)
+        guard let size = try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+            Int64(size) == file.size
+        else { return false }
+        return try sha256(destination) == file.sha256
+    }
+
+    private func verifiedFileIndices() async throws -> Set<Int> {
+        for file in files {
+            try Self.validateManifestFile(file)
+        }
+        let root = self.root
+        let files = self.files
+        return try await withThrowingTaskGroup(of: (Int, Bool).self) { group in
+            var verified = Set<Int>()
+            var nextIndex = 0
+            // Cap parallel SHA-256 hashing at 3 to saturate SSD reads without starving interactive work.
+            let limit = min(Self.maxVerificationConcurrency, files.count)
+            while nextIndex < limit {
+                let index = nextIndex
+                let file = files[index]
+                group.addTask {
+                    try Task.checkCancellation()
+                    return (index, try Self.verifyFile(file, root: root))
+                }
+                nextIndex += 1
+            }
+            for try await (index, ok) in group {
+                if ok { verified.insert(index) }
+                if nextIndex < files.count {
+                    let index = nextIndex
+                    let file = files[index]
+                    group.addTask {
+                        try Task.checkCancellation()
+                        return (index, try Self.verifyFile(file, root: root))
+                    }
+                    nextIndex += 1
+                }
+            }
+            return verified
+        }
+    }
+
     func isReady() -> Bool {
         guard !files.isEmpty,
             let data = try? Data(contentsOf: root.appendingPathComponent("installed.json")),
@@ -53,6 +105,13 @@ actor LocalHaasModelStore {
             let size = try? root.appendingPathComponent(file.path).resourceValues(forKeys: [.fileSizeKey]).fileSize
             return Int64(size ?? -1) == file.size
         }
+    }
+
+    func verifyInstalled() async throws -> Bool {
+        // Never trigger downloads during background preverification; only validate already-installed files.
+        guard isReady() else { return false }
+        let verified = try await verifiedFileIndices()
+        return verified.count == files.count
     }
 
     func install(progress: @escaping @Sendable (Int, Int) -> Void) async throws {
@@ -72,17 +131,14 @@ actor LocalHaasModelStore {
                     (filesystem[.systemFreeSize] as? NSNumber)?.int64Value ?? 0))
             guard capacity >= files.reduce(0, { $0 + $1.size }) * 2 else { throw LocalHaasError.insufficientSpace }
         }
+        let verified = try await verifiedFileIndices()
         for (index, file) in files.enumerated() {
             try Task.checkCancellation()
-            guard !file.path.hasPrefix("/"), !file.path.split(separator: "/").contains(".."),
-                file.url.scheme == "https", file.size > 0
-            else { throw LocalHaasError.invalidDownload(file.path) }
             progress(index, files.count)
-            let destination = root.appendingPathComponent(file.path)
-            if let size = try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                Int64(size) == file.size, try Self.sha256(destination) == file.sha256 {
+            if verified.contains(index) {
                 continue
             }
+            let destination = root.appendingPathComponent(file.path)
             // URLSession's temporary file is never published as an installed model until verified.
             let (temporary, response) = try await session.download(from: file.url)
             defer { try? fm.removeItem(at: temporary) }
