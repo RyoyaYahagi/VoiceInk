@@ -1,16 +1,104 @@
 import Foundation
+import os
+
+final class ShortcutStoreCache: @unchecked Sendable {
+    struct CachedEntry: Sendable {
+        var rawShortcut: Shortcut?
+        var isCleared: Bool
+    }
+
+    private struct State: Sendable {
+        var entries: [ShortcutAction: CachedEntry] = [:]
+        var generation: UInt64 = 0
+    }
+
+    private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
+    private let decode: @Sendable (Data) throws -> Shortcut
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private var defaultsObserver: NSObjectProtocol?
+
+    init(
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default,
+        decode: @escaping @Sendable (Data) throws -> Shortcut = { try JSONDecoder().decode(Shortcut.self, from: $0) }
+    ) {
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+        self.decode = decode
+        // External writes (migrations, `defaults write`, tests) bypass ShortcutStore setters.
+        defaultsObserver = notificationCenter.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: defaults,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidateAll()
+        }
+    }
+
+    deinit {
+        if let defaultsObserver {
+            notificationCenter.removeObserver(defaultsObserver)
+        }
+    }
+
+    func entry(for action: ShortcutAction, onDecodeError: () -> Void) -> CachedEntry {
+        let lookup = state.withLock { state -> (entry: CachedEntry?, generation: UInt64) in
+            (state.entries[action], state.generation)
+        }
+        if let cached = lookup.entry {
+            return cached
+        }
+
+        let isCleared = defaults.bool(forKey: Self.clearedUserDefaultsKey(for: action))
+        let rawShortcut: Shortcut?
+        if let data = defaults.data(forKey: action.userDefaultsKey) {
+            do {
+                rawShortcut = try decode(data)
+            } catch {
+                onDecodeError()
+                rawShortcut = nil
+            }
+        } else {
+            rawShortcut = nil
+        }
+
+        let loaded = CachedEntry(rawShortcut: rawShortcut, isCleared: isCleared)
+        state.withLock { state in
+            // Avoid caching a stale read if an invalidation raced with decoding.
+            guard state.generation == lookup.generation else { return }
+            state.entries[action] = loaded
+        }
+        return loaded
+    }
+
+    func invalidate(for action: ShortcutAction) {
+        state.withLock { state in
+            state.entries.removeValue(forKey: action)
+            state.generation &+= 1
+        }
+    }
+
+    func invalidateAll() {
+        state.withLock { state in
+            state.entries.removeAll(keepingCapacity: true)
+            state.generation &+= 1
+        }
+    }
+
+    static func clearedUserDefaultsKey(for action: ShortcutAction) -> String {
+        "\(action.userDefaultsKey)_cleared"
+    }
+}
 
 enum ShortcutStore {
     static let shortcutDidChange = Notification.Name("ShortcutStoreShortcutDidChange")
+    private static let cache = ShortcutStoreCache()
 
     static func rawShortcut(for action: ShortcutAction) -> Shortcut? {
-        guard let data = shortcutData(for: action) else { return nil }
-        do {
-            return try JSONDecoder().decode(Shortcut.self, from: data)
-        } catch {
+        cache.entry(for: action) {
             ShortcutDiagnostics.storageError(action: action, operation: "decode")
-            return nil
-        }
+        }.rawShortcut
     }
 
     static func shortcut(for action: ShortcutAction) -> Shortcut? {
@@ -18,11 +106,14 @@ enum ShortcutStore {
             return nil
         }
 
-        guard !isShortcutCleared(for: action) else {
+        let entry = cache.entry(for: action) {
+            ShortcutDiagnostics.storageError(action: action, operation: "decode")
+        }
+        guard !entry.isCleared else {
             return nil
         }
 
-        return rawShortcut(for: action)
+        return entry.rawShortcut
     }
 
     static func setShortcut(_ shortcut: Shortcut?, for action: ShortcutAction) {
@@ -54,6 +145,7 @@ enum ShortcutStore {
             ShortcutDiagnostics.notice("store action=\(action.storageName) result=cleared")
         }
 
+        cache.invalidate(for: action)
         NotificationCenter.default.post(
             name: shortcutDidChange,
             object: action
@@ -85,6 +177,7 @@ enum ShortcutStore {
         ShortcutMigration.removeLegacyCustomRecordingShortcut(for: action)
         ShortcutMigration.removeLegacyKeyboardShortcut(for: action)
         ShortcutDiagnostics.notice("store action=\(action.storageName) result=removed")
+        cache.invalidate(for: action)
         NotificationCenter.default.post(
             name: shortcutDidChange,
             object: action
@@ -99,15 +192,13 @@ enum ShortcutStore {
         }
     }
 
-    private static func shortcutData(for action: ShortcutAction) -> Data? {
-        UserDefaults.standard.data(forKey: action.userDefaultsKey)
-    }
-
     static func isShortcutCleared(for action: ShortcutAction) -> Bool {
-        UserDefaults.standard.bool(forKey: clearedUserDefaultsKey(for: action))
+        cache.entry(for: action) {
+            ShortcutDiagnostics.storageError(action: action, operation: "decode")
+        }.isCleared
     }
 
     private static func clearedUserDefaultsKey(for action: ShortcutAction) -> String {
-        "\(action.userDefaultsKey)_cleared"
+        ShortcutStoreCache.clearedUserDefaultsKey(for: action)
     }
 }

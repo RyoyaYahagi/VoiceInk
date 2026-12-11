@@ -2,7 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import IOKit.hidsystem
 
-struct Shortcut: Codable, Equatable, Sendable {
+struct Shortcut: Codable, Equatable, Hashable, Sendable {
     enum Kind: String, Codable, Sendable {
         case key
         case modifierOnly
