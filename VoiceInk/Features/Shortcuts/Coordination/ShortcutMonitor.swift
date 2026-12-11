@@ -22,6 +22,7 @@ final class ShortcutMonitor {
         isKeyDown: @escaping @Sendable (UInt16) -> Bool = { CGEventSource.keyState(.combinedSessionState, key: $0) },
         isShortcutPressed: @escaping @Sendable (Shortcut) -> Bool = { $0.isCurrentlyPressed },
         heldRecordingShortcut: @escaping @Sendable () -> Shortcut? = { nil },
+        hasPendingDoubleTap: @escaping @Sendable (ShortcutAction, TimeInterval) -> Bool = { _, _ in false },
         allowsInput: @escaping @Sendable () -> Bool = { UserSessionInputPolicy.allowsShortcutHandling },
         allowsDispatch: @escaping @MainActor @Sendable () -> Bool = { UserSessionInputPolicy.allowsShortcutDispatch },
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter
@@ -33,6 +34,7 @@ final class ShortcutMonitor {
             isKeyDown: isKeyDown,
             isShortcutPressed: isShortcutPressed,
             heldRecordingShortcut: heldRecordingShortcut,
+            hasPendingDoubleTap: hasPendingDoubleTap,
             allowsInput: allowsInput,
             allowsDispatch: allowsDispatch
         )
@@ -54,6 +56,7 @@ final class ShortcutMonitor {
         shortcuts: [ShortcutAction: Shortcut],
         interruptibleActions: Set<ShortcutAction> = [],
         standaloneModifierActions: Set<ShortcutAction> = [],
+        doubleTapActions: Set<ShortcutAction> = [],
         reservedShortcuts: [Shortcut] = [],
         onShortcutDown: @escaping ShortcutCallback,
         onShortcutUp: @escaping ShortcutCallback,
@@ -69,6 +72,7 @@ final class ShortcutMonitor {
                 shortcuts: shortcuts,
                 interruptibleActions: interruptibleActions,
                 standaloneModifierActions: standaloneModifierActions,
+                doubleTapActions: doubleTapActions,
                 reservedShortcuts: reservedShortcuts,
                 onShortcutDown: onShortcutDown,
                 onShortcutUp: onShortcutUp,
@@ -81,9 +85,14 @@ final class ShortcutMonitor {
         }
     }
 
-    func updateStandaloneModifierActions(_ actions: Set<ShortcutAction>) {
+    func updateStandaloneModifierActions(
+        _ actions: Set<ShortcutAction>,
+        doubleTapActions: Set<ShortcutAction> = []
+    ) {
         let worker = worker
-        tapThread.performAndWait { worker.updateStandaloneModifierActions(actions) }
+        tapThread.performAndWait {
+            worker.updateStandaloneModifierActions(actions, doubleTapActions: doubleTapActions)
+        }
     }
 
     func resetShortcutStates(for actions: Set<ShortcutAction>) {
@@ -137,10 +146,14 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
     }
 
     private var shortcuts: [ShortcutAction: ShortcutState] = [:]
+    // Cache keys to avoid allocating Array(shortcuts.keys) on every input event.
+    private var monitoredActions: [ShortcutAction] = []
     private var pressedKeyCodes = Set<UInt16>()
     private var suppressedMouseButtons = Set<UInt16>()
     private var interruptibleActions: Set<ShortcutAction> = []
     private var standaloneModifierActions: Set<ShortcutAction> = []
+    private var doubleTapActions: Set<ShortcutAction> = []
+    private var chordDispatchPolicy = StandaloneModifierChordDispatchPolicy()
     private var reservedShortcuts: [Shortcut] = []
     private var onShortcutDown: ShortcutCallback?
     private var onShortcutUp: ShortcutCallback?
@@ -157,6 +170,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
     private let isKeyDown: @Sendable (UInt16) -> Bool
     private let isShortcutPressed: @Sendable (Shortcut) -> Bool
     private let heldRecordingShortcut: @Sendable () -> Shortcut?
+    private let hasPendingDoubleTap: @Sendable (ShortcutAction, TimeInterval) -> Bool
     private let allowsInput: @Sendable () -> Bool
     private let allowsDispatch: @MainActor @Sendable () -> Bool
     private let owner: String
@@ -192,6 +206,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
         isKeyDown: @escaping @Sendable (UInt16) -> Bool,
         isShortcutPressed: @escaping @Sendable (Shortcut) -> Bool,
         heldRecordingShortcut: @escaping @Sendable () -> Shortcut?,
+        hasPendingDoubleTap: @escaping @Sendable (ShortcutAction, TimeInterval) -> Bool,
         allowsInput: @escaping @Sendable () -> Bool,
         allowsDispatch: @escaping @MainActor @Sendable () -> Bool
     ) {
@@ -199,6 +214,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
         self.isKeyDown = isKeyDown
         self.isShortcutPressed = isShortcutPressed
         self.heldRecordingShortcut = heldRecordingShortcut
+        self.hasPendingDoubleTap = hasPendingDoubleTap
         self.allowsInput = allowsInput
         self.allowsDispatch = allowsDispatch
         self.owner = owner
@@ -209,6 +225,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
         shortcuts: [ShortcutAction: Shortcut],
         interruptibleActions: Set<ShortcutAction> = [],
         standaloneModifierActions: Set<ShortcutAction> = [],
+        doubleTapActions: Set<ShortcutAction> = [],
         reservedShortcuts: [Shortcut] = [],
         onShortcutDown: @escaping ShortcutCallback,
         onShortcutUp: @escaping ShortcutCallback,
@@ -227,8 +244,10 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
             self.shortcuts[action]?.shortcut != shortcuts[action]
                 || self.interruptibleActions.contains(action) != interruptibleActions.contains(action)
                 || self.standaloneModifierActions.contains(action) != standaloneModifierActions.contains(action)
+                || self.doubleTapActions.contains(action) != doubleTapActions.contains(action)
         }
         resetShortcutStates(for: changedActions.intersection(self.shortcuts.keys))
+        chordDispatchPolicy.clear(actions: changedActions)
         self.shortcuts = shortcuts.reduce(into: [:]) { result, entry in
             result[entry.key] = self.shortcuts[entry.key] ?? ShortcutState(shortcut: entry.value)
             if changedActions.contains(entry.key) {
@@ -236,6 +255,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
                 advanceRevision(for: entry.key)
             }
         }
+        self.monitoredActions = Array(self.shortcuts.keys)
         actionRevisions = actionRevisions.filter { shortcuts[$0.key] != nil }
         publishDispatchValidity()
         self.reservedShortcuts = reservedShortcuts
@@ -243,6 +263,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
 
         self.interruptibleActions = interruptibleActions
         self.standaloneModifierActions = standaloneModifierActions
+        self.doubleTapActions = doubleTapActions
         self.onShortcutDown = onShortcutDown
         self.onShortcutUp = onShortcutUp
         self.onShortcutInterrupted = onShortcutInterrupted
@@ -267,9 +288,16 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
         return eventTap?.isEnabled == true
     }
 
-    func updateStandaloneModifierActions(_ actions: Set<ShortcutAction>) {
-        resetShortcutStates(for: standaloneModifierActions.symmetricDifference(actions).intersection(shortcuts.keys))
+    func updateStandaloneModifierActions(
+        _ actions: Set<ShortcutAction>,
+        doubleTapActions: Set<ShortcutAction> = []
+    ) {
+        let changed = standaloneModifierActions.symmetricDifference(actions)
+            .union(self.doubleTapActions.symmetricDifference(doubleTapActions))
+        resetShortcutStates(for: changed.intersection(shortcuts.keys))
+        chordDispatchPolicy.clear(actions: changed)
         standaloneModifierActions = actions
+        self.doubleTapActions = doubleTapActions
     }
 
     func resetShortcutStates(for actions: Set<ShortcutAction>) {
@@ -280,6 +308,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
             shortcuts[action] = ShortcutState(shortcut: state.shortcut)
             advanceRevision(for: action)
         }
+        chordDispatchPolicy.clear(actions: monitoredActions)
         notifyMonitoringReset(monitoredActions)
     }
 
@@ -317,11 +346,14 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
         notifyMonitoringReset(Set(shortcuts.keys))
 
         shortcuts = [:]
+        monitoredActions = []
         actionRevisions = [:]
         pressedKeyCodes = []
         suppressedMouseButtons = []
         interruptibleActions = []
         standaloneModifierActions = []
+        doubleTapActions = []
+        chordDispatchPolicy.clearAll()
         reservedShortcuts = []
         onShortcutDown = nil
         onShortcutUp = nil
@@ -456,23 +488,23 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
         let modifierFlags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
         let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let inputAllowed = observeInputPolicy()
-        let relevantActions = shortcuts.filter { _, state in
-            switch state.shortcut.kind {
-            case .key:
-                return (eventKind == .keyDown || eventKind == .keyUp) && state.shortcut.keyCode == inputCode
-                    && (state.isDown || ShortcutDiagnostics.shouldTraceKey(code: inputCode, flags: modifierFlags))
-            case .mouseButton: return (eventKind == .mouseDown || eventKind == .mouseUp) && state.shortcut.keyCode == inputCode
-            case .modifierOnly:
-                return eventKind == .flagsChanged && (state.shortcut.keyCode == inputCode || state.shortcut.keyCode == UInt16.max)
+        // Defer diagnostic action formatting so ordinary typing allocates nothing.
+        if !isAutoRepeat || !inputAllowed,
+            let relevantActions = relevantDiagnosticActionSummary(
+                eventKind: eventKind,
+                inputCode: inputCode,
+                modifierFlags: modifierFlags
+            )
+        {
+            if !isAutoRepeat {
+                ShortcutDiagnostics.notice("input owner=\(owner) generation=\(generation) event=\(eventKind) code=\(inputCode) flags=0x\(String(modifierFlags.rawValue, radix: 16)) repeat=false timestamp=\(event.timestamp) sourcePID=\(event.getIntegerValueField(.eventSourceUnixProcessID)) actions=\(relevantActions) pressed=\(pressedActionSummary) inputAllowed=\(inputAllowed) capture=\(ShortcutDiagnostics.captureSummary)")
             }
-        }.keys.map(\.storageName).sorted().joined(separator: ",")
-        if !relevantActions.isEmpty, !isAutoRepeat {
-            ShortcutDiagnostics.notice("input owner=\(owner) generation=\(generation) event=\(eventKind) code=\(inputCode) flags=0x\(String(modifierFlags.rawValue, radix: 16)) repeat=false timestamp=\(event.timestamp) sourcePID=\(event.getIntegerValueField(.eventSourceUnixProcessID)) actions=\(relevantActions) pressed=\(pressedActionSummary) inputAllowed=\(inputAllowed) capture=\(ShortcutDiagnostics.captureSummary)")
+            if !inputAllowed {
+                ShortcutDiagnostics.notice("input owner=\(owner) result=ignored reason=session-input-policy actions=\(relevantActions)")
+                return false
+            }
         }
         guard inputAllowed else {
-            if !relevantActions.isEmpty {
-                ShortcutDiagnostics.notice("input owner=\(owner) result=ignored reason=session-input-policy actions=\(relevantActions)")
-            }
             return false
         }
         return handleEvent(
@@ -525,7 +557,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
             handleShortcutInterruptions(keyCode: inputCode, eventTime: eventTime)
         }
 
-        for action in Array(shortcuts.keys) {
+        for action in monitoredActions {
             guard var state = shortcuts[action] else {
                 continue
             }
@@ -835,6 +867,11 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
                 state.recoveredMissedRelease = false
                 shortcuts[action] = state
                 if shouldTrigger, let pressedAt {
+                    chordDispatchPolicy.recordRelease(
+                        for: action,
+                        at: eventTime,
+                        isDoubleTapAction: doubleTapActions.contains(action)
+                    )
                     dispatchShortcutDown(for: action, eventTime: pressedAt, recoveredMissedRelease: recoveredPress)
                     dispatchShortcutUp(for: action, eventTime: eventTime)
                 } else if shouldDispatchUp {
@@ -886,7 +923,7 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
             return
         }
 
-        for action in Array(shortcuts.keys) {
+        for action in monitoredActions {
             guard var state = shortcuts[action],
                 state.isDown,
                 state.requiresStandaloneRelease,
@@ -915,6 +952,13 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
         for action in standaloneModifierActions {
             guard shortcuts[action]?.shortcut.isModifierOnly == true else { continue }
             guard let callback = onStandaloneModifierChord else { continue }
+            guard chordDispatchPolicy.shouldDispatchChordInterruption(
+                for: action,
+                at: eventTime,
+                doubleTapThreshold: RecordingShortcutModeHandler.doubleTapThreshold,
+                isDoubleTapAction: doubleTapActions.contains(action),
+                hasPendingDoubleTap: hasPendingDoubleTap(action, eventTime)
+            ) else { continue }
             let validity = dispatchValidity
             let queuedGeneration = generation
             let queuedRevision = actionRevisions[action]
@@ -991,6 +1035,44 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
                 await callback?(action, eventTime)
             }
         }
+    }
+
+    private func relevantDiagnosticActionSummary(
+        eventKind: EventKind,
+        inputCode: UInt16,
+        modifierFlags: NSEvent.ModifierFlags
+    ) -> String? {
+        var firstName: String?
+        var multipleNames: [String]?
+        for (action, state) in shortcuts {
+            let isRelevant: Bool
+            switch state.shortcut.kind {
+            case .key:
+                isRelevant = (eventKind == .keyDown || eventKind == .keyUp)
+                    && state.shortcut.keyCode == inputCode
+                    && (state.isDown || ShortcutDiagnostics.shouldTraceKey(code: inputCode, flags: modifierFlags))
+            case .mouseButton:
+                isRelevant = (eventKind == .mouseDown || eventKind == .mouseUp)
+                    && state.shortcut.keyCode == inputCode
+            case .modifierOnly:
+                isRelevant = eventKind == .flagsChanged
+                    && (state.shortcut.keyCode == inputCode || state.shortcut.keyCode == UInt16.max)
+            }
+            guard isRelevant else { continue }
+            let name = action.storageName
+            if var names = multipleNames {
+                names.append(name)
+                multipleNames = names
+            } else if let existing = firstName {
+                multipleNames = [existing, name]
+            } else {
+                firstName = name
+            }
+        }
+        if let multipleNames {
+            return multipleNames.sorted().joined(separator: ",")
+        }
+        return firstName
     }
 
     private var shortcutSummary: String {

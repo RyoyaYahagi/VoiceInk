@@ -2,7 +2,7 @@ import Foundation
 
 @MainActor
 class ModeShortcutManager {
-    private let shortcutMonitor = ShortcutMonitor(owner: "modes")
+    private let shortcutMonitor: ShortcutMonitor
     private let modeProvider: @MainActor () -> RecordingShortcutManager.Mode
     private let shortcutModeHandler: RecordingShortcutModeHandler
     private var shortcutChangeObserver: NSObjectProtocol?
@@ -12,6 +12,12 @@ class ModeShortcutManager {
         modeProvider: @escaping @MainActor () -> RecordingShortcutManager.Mode,
         shortcutModeHandler: RecordingShortcutModeHandler
     ) {
+        self.shortcutMonitor = ShortcutMonitor(
+            owner: "modes",
+            hasPendingDoubleTap: { action, eventTime in
+                shortcutModeHandler.hasPendingDoubleTap(for: action, at: eventTime)
+            }
+        )
         self.modeProvider = modeProvider
         self.shortcutModeHandler = shortcutModeHandler
 
@@ -58,7 +64,10 @@ class ModeShortcutManager {
 
     func recordingModeDidChange() {
         shortcutMonitor.resetShortcutStates(for: monitoredActions)
-        shortcutMonitor.updateStandaloneModifierActions(standaloneModifierActions)
+        shortcutMonitor.updateStandaloneModifierActions(
+            standaloneModifierActions,
+            doubleTapActions: doubleTapActions
+        )
     }
 
     private func refreshModeShortcuts(reason: String) {
@@ -75,6 +84,7 @@ class ModeShortcutManager {
             shortcuts: shortcuts,
             interruptibleActions: Set(shortcuts.keys),
             standaloneModifierActions: standaloneModifierActions,
+            doubleTapActions: doubleTapActions,
             onShortcutDown: { [weak self] action, eventTime in
                 guard let self else { return }
                 guard let modeId = self.modeId(for: action) else {
@@ -116,6 +126,10 @@ class ModeShortcutManager {
 
     private var standaloneModifierActions: Set<ShortcutAction> {
         modeProvider() == .toggle || modeProvider() == .doubleTap ? monitoredActions : []
+    }
+
+    private var doubleTapActions: Set<ShortcutAction> {
+        modeProvider() == .doubleTap ? monitoredActions : []
     }
 
     private func modeId(for action: ShortcutAction) -> UUID? {

@@ -43,7 +43,7 @@ class RecordingShortcutManager: ObservableObject {
     private var recorderUIManager: RecorderUIManager
     private var recorderPanelShortcutManager: RecorderPanelShortcutManager
     private let modeShortcutManager: ModeShortcutManager
-    private let shortcutMonitor = ShortcutMonitor(owner: "recording")
+    private let shortcutMonitor: ShortcutMonitor
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var shortcutChangeObserver: NSObjectProtocol?
     private let shortcutModeHandler: RecordingShortcutModeHandler
@@ -135,6 +135,12 @@ class RecordingShortcutManager: ObservableObject {
             recorderUIManager: recorderUIManager,
             heldRecordingShortcut: { shortcutModeHandler.heldRecordingShortcut }
         )
+        self.shortcutMonitor = ShortcutMonitor(
+            owner: "recording",
+            hasPendingDoubleTap: { action, eventTime in
+                shortcutModeHandler.hasPendingDoubleTap(for: action, at: eventTime)
+            }
+        )
         self.shortcutModeHandler = shortcutModeHandler
         self.primaryRecordingShortcutModeSource = primaryRecordingShortcutModeSource
         self.modeShortcutManager = ModeShortcutManager(
@@ -195,6 +201,7 @@ class RecordingShortcutManager: ObservableObject {
             shortcuts: shortcuts,
             interruptibleActions: interruptibleRecordingActions,
             standaloneModifierActions: standaloneModifierActions,
+            doubleTapActions: doubleTapActions,
             onShortcutDown: { [weak self] action, eventTime in
                 guard let self else { return }
                 guard let mode = self.recordingMode(for: action) else { return }
@@ -244,8 +251,22 @@ class RecordingShortcutManager: ObservableObject {
         return actions
     }
 
+    private var doubleTapActions: Set<ShortcutAction> {
+        var actions = Set<ShortcutAction>()
+        if primaryRecordingShortcutMode == .doubleTap {
+            actions.insert(.primaryRecording)
+        }
+        if secondaryRecordingShortcutMode == .doubleTap {
+            actions.insert(.secondaryRecording)
+        }
+        return actions
+    }
+
     private func updateStandaloneModifierActions() {
-        shortcutMonitor.updateStandaloneModifierActions(standaloneModifierActions)
+        shortcutMonitor.updateStandaloneModifierActions(
+            standaloneModifierActions,
+            doubleTapActions: doubleTapActions
+        )
     }
 
     private func recordingMode(for action: ShortcutAction) -> Mode? {
@@ -338,10 +359,19 @@ private final class RecordingShortcutModeSource {
 
 @MainActor
 final class RecordingShortcutModeHandler {
-    // Tap callbacks read this snapshot without waiting for the main actor.
+    // Tap callbacks read these snapshots without waiting for the main actor.
     private nonisolated let heldShortcut = OSAllocatedUnfairLock<Shortcut?>(initialState: nil)
+    private nonisolated let pendingDoubleTaps = OSAllocatedUnfairLock<[ShortcutAction: TimeInterval]>(initialState: [:])
 
     nonisolated var heldRecordingShortcut: Shortcut? { heldShortcut.withLock { $0 } }
+
+    nonisolated func hasPendingDoubleTap(for action: ShortcutAction, at eventTime: TimeInterval) -> Bool {
+        pendingDoubleTaps.withLock { releaseTimes in
+            guard let firstRelease = releaseTimes[action] else { return false }
+            let elapsed = eventTime - firstRelease
+            return elapsed >= 0 && elapsed <= Self.doubleTapThreshold
+        }
+    }
 
     private let canHandleShortcutAction: @MainActor () -> Bool
     private let isRecorderVisible: @MainActor () -> Bool
@@ -360,10 +390,14 @@ final class RecordingShortcutModeHandler {
     private var activeShortcutCanCancelAccidentalStart = false
     private var activeShortcutIsDoubleTap = false
     private var stateRevision: UInt64 = 0
-    private var pendingDoubleTapReleaseTimes: [ShortcutAction: TimeInterval] = [:]
+    private var pendingDoubleTapReleaseTimes: [ShortcutAction: TimeInterval] = [:] {
+        didSet {
+            pendingDoubleTaps.withLock { $0 = pendingDoubleTapReleaseTimes }
+        }
+    }
 
     private let hybridPressThreshold: TimeInterval = 0.5
-    private let doubleTapThreshold: TimeInterval = 0.7
+    nonisolated static let doubleTapThreshold: TimeInterval = 0.7
 
     init(
         canHandleShortcutAction: @escaping @MainActor () -> Bool,
@@ -592,12 +626,12 @@ final class RecordingShortcutModeHandler {
                 clearPendingDoubleTap(for: action)
                 break
             }
-            if pressDuration < 0 || pressDuration > doubleTapThreshold {
+            if pressDuration < 0 || pressDuration > Self.doubleTapThreshold {
                 logDecision(action, phase: "up", result: "ignored-tap-duration", detail: "duration=\(String(format: "%.3f", pressDuration))")
                 pendingDoubleTapReleaseTimes.removeValue(forKey: action)
             } else if let firstRelease = pendingDoubleTapReleaseTimes.removeValue(forKey: action),
                 eventTime - firstRelease >= 0,
-                eventTime - firstRelease <= doubleTapThreshold
+                eventTime - firstRelease <= Self.doubleTapThreshold
             {
                 logDecision(action, phase: "up", result: "double-tap-triggered", detail: "interval=\(String(format: "%.3f", eventTime - firstRelease))")
                 await toggleRecorderPanel(modeId)

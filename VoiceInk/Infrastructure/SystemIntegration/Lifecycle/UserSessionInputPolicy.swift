@@ -60,18 +60,24 @@ enum UserSessionInputPolicy {
             var revision: UInt64 = 0
             var lockRevision: UInt64 = 0
             var consoleRevision: UInt64 = 0
+            var lastLockedResyncAt: TimeInterval?
+            var isResyncScheduled = false
 
             var allowsInput: Bool { hasSession && onConsole && loginDone && !isLocked }
         }
 
+        private static let lockedResyncInterval: TimeInterval = 1.0
+
         private let state = OSAllocatedUnfairLock(initialState: State())
+        private let resyncQueue = DispatchQueue(
+            label: "com.prakashjoshipax.voiceink.session-policy-resync",
+            qos: .utility
+        )
         private let workspaceCenter = NSWorkspace.shared.notificationCenter
         private let distributedCenter = DistributedNotificationCenter.default()
         private var workspaceObservers: [NSObjectProtocol] = []
-        private let refreshTimer: DispatchSourceTimer
 
         override init() {
-            refreshTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
             super.init()
             // Receive lock changes even while VoiceInk is inactive.
             for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
@@ -94,16 +100,41 @@ enum UserSessionInputPolicy {
             })
             workspaceObservers.append(workspaceCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
                 ShortcutDiagnostics.notice("session event=became-active action=refresh")
-                self?.refresh()
+                self?.scheduleRefresh()
+            })
+            // Re-sync after sleep or display wake because lock notifications can be dropped while asleep.
+            workspaceObservers.append(workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+                ShortcutDiagnostics.notice("session event=did-wake action=refresh")
+                self?.scheduleRefresh()
+            })
+            workspaceObservers.append(workspaceCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { [weak self] _ in
+                ShortcutDiagnostics.notice("session event=screens-did-wake action=refresh")
+                self?.scheduleRefresh()
             })
             refresh()
-            // Reconcile missed notifications off the tap thread.
-            refreshTimer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(1))
-            refreshTimer.setEventHandler { [weak self] in self?.refresh() }
-            refreshTimer.resume()
         }
 
-        var allowsInput: Bool { state.withLock { $0.allowsInput } }
+        var allowsInput: Bool {
+            let now = ProcessInfo.processInfo.systemUptime
+            let (allowed, shouldResync) = state.withLock { state -> (Bool, Bool) in
+                let allowed = state.allowsInput
+                guard !allowed else { return (true, false) }
+                guard !state.isResyncScheduled else { return (false, false) }
+                if let last = state.lastLockedResyncAt, now - last < Self.lockedResyncInterval {
+                    return (false, false)
+                }
+                state.lastLockedResyncAt = now
+                state.isResyncScheduled = true
+                return (false, true)
+            }
+            if shouldResync {
+                // Reconcile off the tap thread so WindowServer IPC cannot trigger tap timeouts.
+                resyncQueue.async { [weak self] in
+                    self?.runRateLimitedRefresh()
+                }
+            }
+            return allowed
+        }
 
         @objc private func screenLockDidChange(_ notification: Notification) {
             let isLocked = notification.name == Notification.Name("com.apple.screenIsLocked")
@@ -115,6 +146,19 @@ enum UserSessionInputPolicy {
             ShortcutDiagnostics.notice("session event=lock-notification locked=\(isLocked)")
         }
 
+        private func scheduleRefresh() {
+            resyncQueue.async { [weak self] in
+                self?.refresh()
+            }
+        }
+
+        private func runRateLimitedRefresh() {
+            defer {
+                state.withLock { $0.isResyncScheduled = false }
+            }
+            refresh()
+        }
+
         private func refresh() {
             let notifications = state.withLock { (lock: $0.lockRevision, console: $0.consoleRevision) }
             while true {
@@ -122,7 +166,7 @@ enum UserSessionInputPolicy {
                 let properties = CGSessionCopyCurrentDictionary() as? [String: Any]
                 let applied = state.withLock { state in
                     // A notification may have changed the session while it was queried.
-                    // Retry immediately so activation never waits for the health timer.
+                    // Retry immediately so activation never stays stale.
                     guard state.revision == revision else { return false }
                     state.revision &+= 1
                     guard let properties else {
@@ -146,7 +190,6 @@ enum UserSessionInputPolicy {
         }
 
         deinit {
-            refreshTimer.cancel()
             for observer in workspaceObservers { workspaceCenter.removeObserver(observer) }
             distributedCenter.removeObserver(self)
         }
