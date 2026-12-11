@@ -352,8 +352,16 @@ final class RecordingShortcutModeHandler {
     private let cancelRecording: @MainActor () async -> Void
 
     private var shortcutPressStartTime: TimeInterval?
-    private var isHandsFreeRecording = false
     private var isShortcutPressed = false
+
+    private var isActiveRecordingSession: Bool {
+        isRecorderVisible() && recordingState().isActiveRecordingSession
+    }
+
+    // Esc 2 回・Return・AppIntent・無音終了など外部終了経路との乖離を防ぐため実状態へ一元化する。
+    var isHandsFreeRecording: Bool {
+        !isShortcutPressed && isActiveRecordingSession
+    }
     private var activeRecordingShortcutAction: ShortcutAction?
     private var activeRecordingShortcutMode: RecordingShortcutManager.Mode?
     private var interruptedRecordingActions: [ShortcutAction: TimeInterval] = [:]
@@ -388,7 +396,6 @@ final class RecordingShortcutModeHandler {
         stateRevision &+= 1
         isShortcutPressed = false
         shortcutPressStartTime = nil
-        isHandsFreeRecording = false
         activeRecordingShortcutAction = nil
         activeRecordingShortcutMode = nil
         interruptedRecordingActions.removeAll()
@@ -442,8 +449,6 @@ final class RecordingShortcutModeHandler {
         activeRecordingShortcutMode = nil
         activeShortcutCanCancelAccidentalStart = false
         activeShortcutIsDoubleTap = false
-        isHandsFreeRecording = isRecorderVisible()
-            && (preservingRecording || !wasHoldMode)
         if shouldFinishHeldRecording {
             finishHeldRecording()
         }
@@ -475,6 +480,7 @@ final class RecordingShortcutModeHandler {
             return
         }
 
+        let wasHandsFreeRecording = isHandsFreeRecording
         stateRevision &+= 1
         isShortcutPressed = true
         let shortcut = canHandleShortcutAction() ? ShortcutStore.shortcut(for: action) : nil
@@ -495,8 +501,7 @@ final class RecordingShortcutModeHandler {
             await toggleRecorderPanel(modeId)
 
         case .hybrid:
-            if isHandsFreeRecording {
-                isHandsFreeRecording = false
+            if wasHandsFreeRecording {
                 guard canHandleShortcutAction() else {
                     logDecision(action, phase: "recording", result: "ignored-engine-state")
                     return
@@ -553,12 +558,10 @@ final class RecordingShortcutModeHandler {
         activeRecordingShortcutMode = nil
         activeShortcutCanCancelAccidentalStart = false
         activeShortcutIsDoubleTap = false
-        let releaseRevision = stateRevision
 
         switch mode {
         case .toggle:
             // Release clears the toggle shortcut's pressed state.
-            isHandsFreeRecording = isRecorderVisible() && (recordingState() == .starting || recordingState() == .recording)
             logDecision(action, phase: "up", result: "toggle-release", detail: "mode=toggle")
 
         case .pushToTalk:
@@ -581,9 +584,10 @@ final class RecordingShortcutModeHandler {
                 }
                 logDecision(action, phase: "up", result: "stop-recording", detail: "mode=hybrid duration=\(String(format: "%.3f", pressDuration))")
                 await toggleRecorderPanel(modeId)
-            } else {
+            } else if isActiveRecordingSession {
                 logDecision(action, phase: "up", result: "hands-free", detail: "mode=hybrid duration=\(String(format: "%.3f", pressDuration))")
-                isHandsFreeRecording = true
+            } else {
+                logDecision(action, phase: "up", result: "recorder-inactive", detail: "mode=hybrid duration=\(String(format: "%.3f", pressDuration))")
             }
 
         case .doubleTap:
@@ -601,9 +605,6 @@ final class RecordingShortcutModeHandler {
             {
                 logDecision(action, phase: "up", result: "double-tap-triggered", detail: "interval=\(String(format: "%.3f", eventTime - firstRelease))")
                 await toggleRecorderPanel(modeId)
-                if stateRevision == releaseRevision {
-                    isHandsFreeRecording = isRecorderVisible()
-                }
             } else {
                 logDecision(action, phase: "up", result: "waiting-second-tap")
                 pendingDoubleTapReleaseTimes[action] = eventTime

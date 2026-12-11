@@ -1,3 +1,8 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 enum LocalCLITemplate: String, CaseIterable, Identifiable {
@@ -109,12 +114,13 @@ final class LocalCLIService {
         """
     }
 
-    private func executeCommand(
+    func executeCommand(
         commandTemplate: String,
         systemPrompt: String,
         userPrompt: String,
         fullPrompt: String,
-        timeout: Double
+        timeout: Double,
+        killGracePeriod: Double = 2
     ) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -139,6 +145,11 @@ final class LocalCLIService {
                 process.standardOutput = outputPipe
                 process.standardError = errorPipe
 
+                let semaphore = DispatchSemaphore(value: 0)
+                process.terminationHandler = { _ in
+                    semaphore.signal()
+                }
+
                 do {
                     try process.run()
                 } catch {
@@ -146,33 +157,35 @@ final class LocalCLIService {
                     return
                 }
 
-                if let inputPipe {
-                    if let inputData = fullPrompt.data(using: .utf8) {
-                        inputPipe.fileHandleForWriting.write(inputData)
-                    }
-                    try? inputPipe.fileHandleForWriting.close()
-                }
+                // 64KB 超の出力でパイプが詰まって子プロセスが停止しないよう、終了待ち前に並列ドレインする。
+                let drainGroup = DispatchGroup()
+                let stdoutBuffer = LocalCLIPipeDataBuffer()
+                let stderrBuffer = LocalCLIPipeDataBuffer()
+                Self.drain(outputPipe.fileHandleForReading, into: stdoutBuffer, group: drainGroup)
+                Self.drain(errorPipe.fileHandleForReading, into: stderrBuffer, group: drainGroup)
 
-                let semaphore = DispatchSemaphore(value: 0)
-                process.terminationHandler = { _ in
-                    semaphore.signal()
+                if let inputPipe {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if let inputData = fullPrompt.data(using: .utf8) {
+                            // 子プロセスの早期終了に伴う書き込み失敗で呼び出し元を落とさない。
+                            try? inputPipe.fileHandleForWriting.write(contentsOf: inputData)
+                        }
+                        try? inputPipe.fileHandleForWriting.close()
+                    }
                 }
 
                 let waitResult = semaphore.wait(timeout: .now() + timeout)
                 if waitResult == .timedOut {
-                    if process.isRunning {
-                        process.terminate()
-                        _ = semaphore.wait(timeout: .now() + 2)
-                    }
+                    Self.terminate(process, semaphore: semaphore, gracePeriod: killGracePeriod)
+                    _ = drainGroup.wait(timeout: .now() + 1)
                     continuation.resume(throwing: LocalCLIError.timeout(seconds: timeout))
                     return
                 }
 
-                let stdoutData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-                let stderrData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+                drainGroup.wait()
 
-                let stdout = Self.cleanOutput(String(data: stdoutData, encoding: .utf8) ?? "")
-                let stderr = Self.cleanOutput(String(data: stderrData, encoding: .utf8) ?? "")
+                let stdout = Self.cleanOutput(stdoutBuffer.stringValue())
+                let stderr = Self.cleanOutput(stderrBuffer.stringValue())
 
                 if process.terminationStatus != 0 {
                     let looksLikeCommandNotFound =
@@ -197,8 +210,62 @@ final class LocalCLIService {
         }
     }
 
+    private static func drain(
+        _ handle: FileHandle,
+        into buffer: LocalCLIPipeDataBuffer,
+        group: DispatchGroup
+    ) {
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer {
+                try? handle.close()
+                group.leave()
+            }
+
+            let data = handle.readDataToEndOfFile()
+            buffer.append(data)
+        }
+    }
+
+    private static func terminate(
+        _ process: Process,
+        semaphore: DispatchSemaphore,
+        gracePeriod: Double
+    ) {
+        guard process.isRunning else { return }
+
+        process.terminate()
+        if semaphore.wait(timeout: .now() + gracePeriod) == .success {
+            return
+        }
+
+        // SIGTERM を無視する子プロセスが残留しないよう SIGKILL で強制終了する。
+        guard process.isRunning else { return }
+        _ = kill(process.processIdentifier, SIGKILL)
+        _ = semaphore.wait(timeout: .now() + 1)
+    }
+
     private static func cleanOutput(_ value: String) -> String {
         value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private final class LocalCLIPipeDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ newData: Data) {
+        guard !newData.isEmpty else { return }
+        lock.lock()
+        data.append(newData)
+        lock.unlock()
+    }
+
+    func stringValue() -> String {
+        lock.lock()
+        let value = data
+        lock.unlock()
+        return String(data: value, encoding: .utf8) ?? ""
     }
 }
 
