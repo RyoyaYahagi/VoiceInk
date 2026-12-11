@@ -107,8 +107,8 @@ class TranscriptionModelManager: ObservableObject {
         ensureSelectedLanguageIsSupported(by: model)
 
         if model.provider != .whisper {
-            whisperModelManager?.loadedWhisperModel = nil
-            whisperModelManager?.isModelLoaded = true
+            // Release native whisper.cpp memory instead of only clearing UI state when switching away.
+            whisperModelManager?.unloadModel()
         }
 
         NotificationCenter.default.post(name: .didChangeModel, object: nil, userInfo: ["modelName": model.name])
@@ -178,8 +178,7 @@ class TranscriptionModelManager: ObservableObject {
         if currentTranscriptionModel?.name == modelName {
             currentTranscriptionModel = nil
             UserDefaults.standard.removeObject(forKey: "CurrentTranscriptionModel")
-            whisperModelManager?.loadedWhisperModel = nil
-            whisperModelManager?.isModelLoaded = false
+            whisperModelManager?.unloadModel()
             UserDefaults.standard.removeObject(forKey: "CurrentModel")
         }
         refreshAllAvailableModels()
