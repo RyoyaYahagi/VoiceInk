@@ -18,6 +18,9 @@ extension AutoLearnService {
         repeat {
             valueSampleRequested = false
             guard await sampleSnapshotIfActive(token: token) else { return }
+            if activeToken == token {
+                refreshedByValueChangeSinceLastSample = true
+            }
         } while valueSampleRequested
     }
 
@@ -105,9 +108,21 @@ extension AutoLearnService {
                 guard let self else { return }
                 let interval = AutoLearnLimits.snapshotSamplingIntervalNanoseconds
                 guard await self.sleep(nanoseconds: interval) else { return }
-                guard await self.sampleSnapshotIfActive(token: token) else { return }
+                guard await self.sampleSnapshotForTimerIfNeeded(token: token) else { return }
             }
         }
+    }
+
+    func sampleSnapshotForTimerIfNeeded(token: AutoLearnPasteToken) async -> Bool {
+        guard activeToken == token, AutoLearnSettings.isEnabled else { return false }
+        // Skip only the tick already covered by a recent value-change refresh
+        // so editors without AXValueChanged still preserve lastReadableText.
+        if refreshedByValueChangeSinceLastSample {
+            refreshedByValueChangeSinceLastSample = false
+            return true
+        }
+        await accessibilityRuntime.refreshSnapshot(token: token)
+        return true
     }
 
     /// 1 回分の読み直し。セッションが続いていれば true を返す。

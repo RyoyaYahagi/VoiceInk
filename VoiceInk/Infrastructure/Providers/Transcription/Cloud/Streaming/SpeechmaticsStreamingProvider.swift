@@ -28,19 +28,20 @@ final class SpeechmaticsStreamingProvider: StreamingTranscriptionProvider {
             throw StreamingTranscriptionError.missingAPIKey
         }
 
-        // Cancel any existing forwarding task before starting a new one
         forwardingTask?.cancel()
-        startEventForwarding()
+        forwardingTask = CloudStreamingProviderSupport.forwardEvents(
+            from: client.transcriptionEvents,
+            to: eventsContinuation
+        )
 
         do {
             let operatingPoint = model.name.contains("standard") ? "standard" : "enhanced"
             try await client.connect(
                 apiKey: apiKey, model: operatingPoint, language: language, customVocabulary: customVocabulary)
         } catch {
-            // Clean up forwarding task on connection failure
             forwardingTask?.cancel()
             forwardingTask = nil
-            throw mapError(error)
+            throw CloudStreamingProviderSupport.mapError(error)
         }
     }
 
@@ -48,7 +49,7 @@ final class SpeechmaticsStreamingProvider: StreamingTranscriptionProvider {
         do {
             try await client.sendAudioChunk(data)
         } catch {
-            throw mapError(error)
+            throw CloudStreamingProviderSupport.mapError(error)
         }
     }
 
@@ -56,7 +57,7 @@ final class SpeechmaticsStreamingProvider: StreamingTranscriptionProvider {
         do {
             try await client.commit()
         } catch {
-            throw mapError(error)
+            throw CloudStreamingProviderSupport.mapError(error)
         }
     }
 
@@ -65,39 +66,5 @@ final class SpeechmaticsStreamingProvider: StreamingTranscriptionProvider {
         forwardingTask = nil
         await client.disconnect()
         eventsContinuation?.finish()
-    }
-
-    // MARK: - Private
-
-    private func startEventForwarding() {
-        forwardingTask = Task { [weak self] in
-            guard let self else { return }
-            for await event in self.client.transcriptionEvents {
-                switch event {
-                case .sessionStarted:
-                    self.eventsContinuation?.yield(.sessionStarted)
-                case .partial(let text):
-                    self.eventsContinuation?.yield(.partial(text: text))
-                case .committed(let text):
-                    self.eventsContinuation?.yield(.committed(text: text))
-                case .error(let message):
-                    self.eventsContinuation?.yield(.error(StreamingTranscriptionError.serverError(message)))
-                }
-            }
-        }
-    }
-
-    private func mapError(_ error: Error) -> Error {
-        guard let llmError = error as? LLMKitError else { return error }
-        switch llmError {
-        case .missingAPIKey:
-            return StreamingTranscriptionError.missingAPIKey
-        case .httpError(_, let message):
-            return StreamingTranscriptionError.serverError(message)
-        case .networkError(let detail):
-            return StreamingTranscriptionError.connectionFailed(detail)
-        default:
-            return StreamingTranscriptionError.serverError(llmError.localizedDescription)
-        }
     }
 }

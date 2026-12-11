@@ -56,6 +56,21 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
                     pastedRange = resolvedRange
                     break
                 }
+                if reading.source.hasPrefix("native-"),
+                    reading.selection != nil,
+                    let markerReading = textReader.markerReading(for: reading)
+                {
+                    lastReading = markerReading
+                    if let resolvedRange = resolvedPastedRange(
+                        for: text,
+                        selectionAfterPaste: markerReading.selection,
+                        fieldText: markerReading.fieldText
+                    ) {
+                        matchedReading = markerReading
+                        pastedRange = resolvedRange
+                        break
+                    }
+                }
             }
 
             guard let reading = matchedReading, let pastedRange else {
@@ -166,7 +181,7 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
     }
 
     private func isBlank(_ text: String) -> Bool {
-        AutoLearnTextNormalizer.accessibilityComparable(text).isEmpty
+        AutoLearnTextNormalizer.isBlank(text)
     }
 
     private func AXProcessID(_ element: AXUIElement) -> pid_t {

@@ -29,6 +29,103 @@ enum AutoLearnTextNormalizer {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .precomposedStringWithCanonicalMapping
     }
+
+    /// Avoids allocating intermediate normalized strings during periodic refreshes
+    /// while matching `accessibilityComparable(text).isEmpty`.
+    static func isBlank(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x0009...0x000D, 0x0020, 0x0085, 0x00A0, 0x200B, 0x2028, 0x2029, 0xFEFF:
+                continue
+            default:
+                if !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+}
+
+enum AutoLearnPasteObservationAction: Equatable, Sendable {
+    case ignore
+    case finalizePreviousOnly
+    case finalizePreviousAndObserve
+}
+
+enum AutoLearnPasteObservationPolicy {
+    /// Auto-send submits right after paste, so starting a new observation wastes
+    /// Accessibility work and risks cancelling the previous session's finalization.
+    static func action(
+        isEnabled: Bool,
+        commandPosted: Bool,
+        sendKeyEnabled: Bool,
+        hasProcessID: Bool
+    ) -> AutoLearnPasteObservationAction {
+        guard isEnabled, commandPosted else { return .ignore }
+        if sendKeyEnabled {
+            return .finalizePreviousOnly
+        }
+        return hasProcessID ? .finalizePreviousAndObserve : .finalizePreviousOnly
+    }
+}
+
+/// Preserves the user's pre-paste clipboard across back-to-back pastes without
+/// overwriting content the user manually copied between pastes.
+struct ClipboardRestoreSessionTracker<Snapshot> {
+    struct PendingSession {
+        let snapshot: Snapshot
+        let expectedText: String
+        let sessionID: String
+    }
+
+    private(set) var pending: PendingSession?
+
+    mutating func takePending() -> PendingSession? {
+        let current = pending
+        pending = nil
+        return current
+    }
+
+    mutating func resolveSnapshotForNextPaste(
+        pending: PendingSession?,
+        shouldRestoreClipboard: Bool,
+        pasteboardStillOwned: (String, String) -> Bool,
+        captureCurrentClipboard: () -> Snapshot,
+        emptySnapshot: Snapshot
+    ) -> Snapshot {
+        guard shouldRestoreClipboard else { return emptySnapshot }
+        if let pending, pasteboardStillOwned(pending.expectedText, pending.sessionID) {
+            return pending.snapshot
+        }
+        return captureCurrentClipboard()
+    }
+
+    mutating func registerScheduledRestore(
+        snapshot: Snapshot,
+        expectedText: String,
+        sessionID: String
+    ) {
+        pending = PendingSession(
+            snapshot: snapshot,
+            expectedText: expectedText,
+            sessionID: sessionID
+        )
+    }
+
+    mutating func completeRestoreIfCurrent(
+        sessionID: String,
+        pasteboardStillOwned: (String, String) -> Bool
+    ) -> Snapshot? {
+        guard let current = pending, current.sessionID == sessionID else {
+            return nil
+        }
+        pending = nil
+        guard pasteboardStillOwned(current.expectedText, current.sessionID) else {
+            return nil
+        }
+        return current.snapshot
+    }
 }
 
 struct AutoLearnPasteToken: Hashable, Sendable {

@@ -29,9 +29,11 @@ extension AccessibilityTextReader {
             selectedEditableElement: { self.selectedEditableElement(in: $0, processID: processID) }
         )
         for candidate in candidates {
-            let editable = resolver.resolve(in: candidate.element) ?? resolver.resolve(fromFocus: candidate.element) {
+            // Walking up from focus takes at most 8 parent hops, whereas
+            // breadth-first traversal can inspect up to 64 descendants.
+            let editable = resolver.resolve(fromFocus: candidate.element) {
                 self.copyElement(kAXParentAttribute as CFString, from: $0)
-            }
+            } ?? resolver.resolve(in: candidate.element)
             guard let editable else { continue }
             let readings = makeReadings(from: editable, appElement: appElement, focusSource: "web-selection")
             if !readings.isEmpty { return readings }

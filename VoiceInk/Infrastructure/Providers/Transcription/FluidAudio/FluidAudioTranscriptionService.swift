@@ -1,3 +1,4 @@
+import Dispatch
 import FluidAudio
 import Foundation
 import os.log
@@ -19,8 +20,44 @@ class FluidAudioTranscriptionService: TranscriptionService {
     private var activeNemotronModelName: String?
     private var cachedModels: AsrModels?
     private var loadingTask: (version: AsrModelVersion, task: Task<AsrModels, Error>)?
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private let audioConverter = AudioConverter()
     private let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "FluidAudioTranscriptionService")
+
+    init() {
+        // Match OfflineTranscribeCppService so unused FluidAudio runtimes release memory on model switch or memory pressure.
+        let observer = NotificationCenter.default.addObserver(
+            forName: .didChangeModel,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let selectedModelName = notification.userInfo?["modelName"] as? String else { return }
+            Task { @MainActor [weak self] in
+                await self?.handleModelDidChange(selectedModelName: selectedModelName)
+            }
+        }
+        notificationObservers.append(observer)
+
+        let pressureSource = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        pressureSource.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.releaseAllCachedModels()
+            }
+        }
+        pressureSource.resume()
+        memoryPressureSource = pressureSource
+    }
+
+    deinit {
+        memoryPressureSource?.cancel()
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     @MainActor
     func prewarmUnifiedModel(isRealtime: Bool) async throws {
@@ -284,6 +321,63 @@ class FluidAudioTranscriptionService: TranscriptionService {
     // Releases ASR/VAD resources but preserves cached models for reuse
     func cleanup() async {
         await cleanupLoadedManagers()
+    }
+
+    @MainActor
+    func releaseAllCachedModels() async {
+        releaseLegacyAsrCache()
+        await cleanupLoadedManagers()
+        await clearUnifiedModelCaches()
+        logger.notice("FluidAudio cached models released")
+    }
+
+    private func releaseLegacyAsrCache() {
+        loadingTask?.task.cancel()
+        loadingTask = nil
+        cachedModels = nil
+    }
+
+    @MainActor
+    private func clearUnifiedModelCaches() async {
+        await unifiedStreamingModels.clearAll()
+        await unifiedBatchModels.clearAll()
+    }
+
+    @MainActor
+    private func handleModelDidChange(selectedModelName: String) async {
+        let selectedModel = TranscriptionModelRegistry.models.first { $0.name == selectedModelName }
+        guard selectedModel?.provider == .fluidAudio else {
+            await releaseAllCachedModels()
+            return
+        }
+
+        if FluidAudioModelManager.isParakeetUnifiedModel(named: selectedModelName) {
+            releaseLegacyAsrCache()
+            await cleanupLoadedManagers()
+            return
+        }
+
+        await clearUnifiedModelCaches()
+
+        if FluidAudioModelManager.isNemotronModel(named: selectedModelName) {
+            releaseLegacyAsrCache()
+            if activeNemotronModelName != selectedModelName || asrManager != nil {
+                await cleanupLoadedManagers()
+            }
+            return
+        }
+
+        let targetVersion = FluidAudioModelManager.asrVersion(for: selectedModelName)
+        if let cached = cachedModels, cached.version != targetVersion {
+            cachedModels = nil
+        }
+        if let loading = loadingTask, loading.version != targetVersion {
+            loading.task.cancel()
+            loadingTask = nil
+        }
+        if (activeVersion != nil && activeVersion != targetVersion) || nemotronAsrManager != nil {
+            await cleanupLoadedManagers()
+        }
     }
 
 }

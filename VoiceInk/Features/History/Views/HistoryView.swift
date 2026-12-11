@@ -21,6 +21,7 @@ struct HistoryView: View {
     @State private var hasMoreContent = true
     @State private var paginationCursor: PaginationCursor?
     @State private var isViewCurrentlyVisible = false
+    @State private var searchTask: Task<Void, Never>?
 
     private let exportService = VoiceInkCSVExportService()
     private let pageSize = 20
@@ -36,7 +37,10 @@ struct HistoryView: View {
         return descriptor
     }
 
-    private func cursorQueryDescriptor(after cursor: PaginationCursor? = nil) -> FetchDescriptor<Transcription> {
+    private func cursorQueryDescriptor(
+        after cursor: PaginationCursor? = nil,
+        query searchQuery: String? = nil
+    ) -> FetchDescriptor<Transcription> {
         var descriptor = FetchDescriptor<Transcription>(
             sortBy: [
                 SortDescriptor(\Transcription.timestamp, order: .reverse),
@@ -44,8 +48,8 @@ struct HistoryView: View {
             ]
         )
 
-        if !searchText.isEmpty {
-            let query = searchText
+        let query = searchQuery ?? searchText
+        if !query.isEmpty {
             if let cursor {
                 let cursorTimestamp = cursor.timestamp
                 let cursorID = cursor.id
@@ -153,22 +157,25 @@ struct HistoryView: View {
         .onAppear {
             isViewCurrentlyVisible = true
             isSearchFocused = true
+            searchTask?.cancel()
+            searchTask = nil
             Task { await loadInitialContent() }
         }
         .onDisappear {
             isViewCurrentlyVisible = false
+            searchTask?.cancel()
+            searchTask = nil
+            isLoading = false
         }
-        .onChange(of: searchText) { _, _ in
-            Task {
-                resetPagination()
-                await loadInitialContent()
-            }
+        .onChange(of: searchText) { _, newValue in
+            scheduleSearch(for: newValue)
         }
         .onChange(of: latestTranscriptionIndicator.first?.id) { oldId, newId in
             guard isViewCurrentlyVisible else { return }
             if newId != oldId {
+                searchTask?.cancel()
+                searchTask = nil
                 Task {
-                    resetPagination()
                     await loadInitialContent()
                 }
             }
@@ -300,13 +307,29 @@ struct HistoryView: View {
     // MARK: - Data Loading
 
     @MainActor
-    private func loadInitialContent() async {
+    private func scheduleSearch(for query: String) {
+        searchTask?.cancel()
         isLoading = true
-        defer { isLoading = false }
+        // Debounce keystrokes and replace results atomically to avoid redundant fetches and empty-state flicker.
+        searchTask = Task {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            await loadInitialContent(query: query)
+        }
+    }
+
+    @MainActor
+    private func loadInitialContent(query: String? = nil) async {
+        isLoading = true
+        defer {
+            if !Task.isCancelled {
+                isLoading = false
+            }
+        }
 
         do {
-            paginationCursor = nil
-            let items = try modelContext.fetch(cursorQueryDescriptor())
+            let items = try modelContext.fetch(cursorQueryDescriptor(query: query))
+            guard !Task.isCancelled else { return }
             let page = Array(items.prefix(pageSize))
             displayedTranscriptions = page
             paginationCursor = page.last.map { PaginationCursor(timestamp: $0.timestamp, id: $0.id) }
@@ -332,14 +355,6 @@ struct HistoryView: View {
         } catch {
             print("Error loading more transcriptions: \(error)")
         }
-    }
-
-    @MainActor
-    private func resetPagination() {
-        displayedTranscriptions = []
-        paginationCursor = nil
-        hasMoreContent = true
-        isLoading = false
     }
 
     // MARK: - Selection & Deletion

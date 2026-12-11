@@ -1,8 +1,17 @@
 import Darwin
+import Dispatch
 import Foundation
 
 /// One ticket per recognition request: cancellation cannot terminate another request.
 final class LocalHaasProcess: @unchecked Sendable {
+    // No user Python configuration, shell, or network-backed model discovery.
+    static let sanitizedEnvironment = [
+        "PATH": "/usr/bin:/bin",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HF_HUB_OFFLINE": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+    ]
+
     private let lock = NSLock()
     private let process = Process()
     private var cancelled = false
@@ -34,9 +43,7 @@ final class LocalHaasProcess: @unchecked Sendable {
                         outputHandle = handle
                         self.process.executableURL = executable
                         self.process.arguments = arguments
-                        // No user Python configuration, shell, or network-backed model discovery.
-                        self.process.environment = ["PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1",
-                            "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false"]
+                        self.process.environment = Self.sanitizedEnvironment
                         self.process.standardInput = FileHandle.nullDevice
                         self.process.standardOutput = handle
                         self.process.standardError = FileHandle.nullDevice
@@ -72,5 +79,475 @@ final class LocalHaasProcess: @unchecked Sendable {
                 }
             }
         } onCancel: { self.cancel() }
+    }
+}
+
+private final class LocalHaasWorkerReply<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+
+    init(_ continuation: CheckedContinuation<Value, Error>) {
+        self.continuation = continuation
+    }
+
+    func resolve(_ result: Result<Value, Error>) {
+        lock.lock()
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(with: result)
+    }
+}
+
+private enum LocalHaasWorkerWaiter {
+    case standard(CheckedContinuation<Void, Never>)
+    case cancellable(id: UUID, continuation: CheckedContinuation<Void, Error>)
+
+    var id: UUID? {
+        guard case .cancellable(let id, _) = self else { return nil }
+        return id
+    }
+
+    func resume() {
+        switch self {
+        case .standard(let continuation): continuation.resume()
+        case .cancellable(_, let continuation): continuation.resume()
+        }
+    }
+
+    func cancel() {
+        guard case .cancellable(_, let continuation) = self else { return }
+        continuation.resume(throwing: CancellationError())
+    }
+}
+
+private enum LocalHaasTerminationReason {
+    case none, cancelled, timedOut
+}
+
+private final class LocalHaasWorkerSession: @unchecked Sendable {
+    private static let maxResponseBytes = 1024 * 1024
+    private static let ignoreSIGPIPE: Void = { _ = signal(SIGPIPE, SIG_IGN) }()
+
+    let id = UUID()
+    private let lock = NSLock()
+    private let process = Process()
+    private let stdinPipe = Pipe()
+    private let stdoutPipe = Pipe()
+    private let ioQueue = DispatchQueue(label: "com.voiceink.local-haas.worker-io", qos: .userInitiated)
+    private var terminated = false
+    private var reason: LocalHaasTerminationReason = .none
+    private var readBuffer = Data()
+
+    init(executable: URL, scriptURL: URL, modelsURL: URL, idleTimeoutSeconds: Int) throws {
+        process.executableURL = executable
+        process.arguments = [
+            "-I", "-B", scriptURL.path,
+            "--models", modelsURL.path,
+            "--worker",
+            "--idle-timeout", "\(idleTimeoutSeconds)",
+        ]
+        process.environment = LocalHaasProcess.sanitizedEnvironment
+        process.standardInput = stdinPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        // Prevent SIGPIPE from killing the host app if the worker exits before a write completes.
+        _ = Self.ignoreSIGPIPE
+        // Close child-owned pipe ends in the parent so child exit immediately surfaces as EOF.
+        try? stdinPipe.fileHandleForReading.close()
+        try? stdoutPipe.fileHandleForWriting.close()
+    }
+
+    var isAlive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !terminated && process.isRunning
+    }
+
+    func terminate(reason: LocalHaasTerminationReason = .none) {
+        lock.lock()
+        if self.reason == .none { self.reason = reason }
+        let alreadyTerminated = terminated
+        terminated = true
+        let running = process.isRunning
+        let pid = process.processIdentifier
+        lock.unlock()
+        guard !alreadyTerminated else { return }
+        try? stdinPipe.fileHandleForWriting.close()
+        try? stdoutPipe.fileHandleForReading.close()
+        if running { kill(pid, SIGKILL) }
+    }
+
+    func gracefulClose() {
+        lock.lock()
+        let alreadyTerminated = terminated
+        terminated = true
+        let running = process.isRunning
+        let pid = process.processIdentifier
+        lock.unlock()
+        guard !alreadyTerminated else { return }
+        // Closing stdin lets the worker exit cleanly via EOF and free native model memory.
+        try? stdinPipe.fileHandleForWriting.close()
+        try? stdoutPipe.fileHandleForReading.close()
+        guard running else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+            if self.process.isRunning { kill(pid, SIGKILL) }
+        }
+    }
+
+    func send(requestID: String, audioURL: URL, timeout: TimeInterval) async throws -> Data {
+        struct Request: Encodable {
+            let id: String
+            let audio: String
+        }
+        var payload = try JSONEncoder().encode(Request(id: requestID, audio: audioURL.path))
+        payload.append(0x0A)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let reply = LocalHaasWorkerReply<Data>(continuation)
+                ioQueue.async {
+                    let deadline = DispatchWorkItem { [weak self] in
+                        self?.terminate(reason: .timedOut)
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + max(1, timeout), execute: deadline)
+                    defer { deadline.cancel() }
+
+                    do {
+                        try self.stdinPipe.fileHandleForWriting.write(contentsOf: payload)
+                        let line = try self.readLine()
+                        reply.resolve(.success(line))
+                    } catch {
+                        reply.resolve(.failure(self.mappedError(fallback: error)))
+                    }
+                }
+            }
+        } onCancel: {
+            self.terminate(reason: .cancelled)
+        }
+    }
+
+    private func readLine() throws -> Data {
+        let handle = stdoutPipe.fileHandleForReading
+        while true {
+            if let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
+                let line = readBuffer.prefix(upTo: newlineIndex)
+                readBuffer.removeSubrange(readBuffer.startIndex...newlineIndex)
+                return Data(line)
+            }
+            guard readBuffer.count <= Self.maxResponseBytes else {
+                throw LocalHaasError.workerFailed
+            }
+            guard let chunk = try handle.read(upToCount: 4096), !chunk.isEmpty else {
+                throw LocalHaasError.workerFailed
+            }
+            readBuffer.append(chunk)
+        }
+    }
+
+    private func mappedError(fallback: Error) -> Error {
+        lock.lock()
+        let reason = self.reason
+        lock.unlock()
+        switch reason {
+        case .timedOut: return URLError(.timedOut)
+        case .cancelled: return CancellationError()
+        case .none: return LocalHaasError.workerFailed
+        }
+    }
+}
+
+/// Allows synchronous teardown from applicationWillTerminate without awaiting the actor.
+private final class LocalHaasActiveSessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: LocalHaasWorkerSession?
+
+    func set(_ session: LocalHaasWorkerSession?) {
+        lock.lock()
+        self.session = session
+        lock.unlock()
+    }
+
+    func installMemoryPressureSourceIfNeeded(_ makeSource: () -> DispatchSourceMemoryPressure) {
+        lock.lock()
+        if memoryPressureSource != nil {
+            lock.unlock()
+            return
+        }
+        let source = makeSource()
+        memoryPressureSource = source
+        lock.unlock()
+        source.resume()
+    }
+
+    func terminateImmediately() {
+        lock.lock()
+        let active = session
+        session = nil
+        lock.unlock()
+        active?.terminate(reason: .cancelled)
+    }
+
+    func cancelMonitoringAndTerminate() {
+        lock.lock()
+        let active = session
+        session = nil
+        let source = memoryPressureSource
+        memoryPressureSource = nil
+        lock.unlock()
+        source?.cancel()
+        active?.terminate(reason: .cancelled)
+    }
+}
+
+/// Keeps a warm `--worker` Python process across back-to-back dictations, releasing it on idle or memory pressure.
+actor LocalHaasWorker {
+    static let defaultWarmGracePeriod: Duration = .seconds(60)
+
+    private let executable: URL
+    private let scriptURL: URL
+    private let modelsURL: URL
+    private let warmGracePeriod: Duration
+    private let workerIdleTimeoutSeconds: Int
+    private let activeSessionBox = LocalHaasActiveSessionBox()
+
+    private var session: LocalHaasWorkerSession?
+    private var operationIsActive = false
+    private var operationWaiters: [LocalHaasWorkerWaiter] = []
+    private var idleShutdownTask: Task<Void, Never>?
+    private var idleShutdownToken: UUID?
+    private var shutdownAfterOperation = false
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+
+    init(
+        executable: URL,
+        scriptURL: URL,
+        modelsURL: URL,
+        warmGracePeriod: Duration = defaultWarmGracePeriod,
+        workerIdleTimeoutSeconds: Int = 65
+    ) {
+        self.executable = executable
+        self.scriptURL = scriptURL
+        self.modelsURL = modelsURL
+        self.warmGracePeriod = warmGracePeriod
+        self.workerIdleTimeoutSeconds = workerIdleTimeoutSeconds
+    }
+
+    deinit {
+        activeSessionBox.cancelMonitoringAndTerminate()
+    }
+
+    nonisolated func terminateImmediately() {
+        activeSessionBox.terminateImmediately()
+        Task { await self.clearStateAfterImmediateTermination() }
+    }
+
+    func transcribe(audioURL: URL, timeout: TimeInterval) async throws -> Data {
+        try await acquireCancellableOperation()
+        defer { releaseOperation() }
+
+        try Task.checkCancellation()
+        cancelIdleShutdown()
+        shutdownAfterOperation = false
+        ensureMemoryPressureMonitoring()
+
+        let (activeSession, wasReused) = try obtainSession()
+        let requestID = UUID().uuidString
+        do {
+            let data = try await activeSession.send(requestID: requestID, audioURL: audioURL, timeout: timeout)
+            try Task.checkCancellation()
+            finishRequest(for: activeSession)
+            return data
+        } catch {
+            terminateSession(activeSession)
+            if Task.isCancelled || error is CancellationError {
+                throw CancellationError()
+            }
+            if let urlError = error as? URLError, urlError.code == .timedOut {
+                throw urlError
+            }
+            // If a reused warm worker died between dictations, transparently restart once on a fresh worker.
+            guard wasReused else { throw error }
+            let freshSession = try spawnFreshSession()
+            do {
+                let data = try await freshSession.send(
+                    requestID: UUID().uuidString, audioURL: audioURL, timeout: timeout
+                )
+                try Task.checkCancellation()
+                finishRequest(for: freshSession)
+                return data
+            } catch {
+                terminateSession(freshSession)
+                if Task.isCancelled || error is CancellationError {
+                    throw CancellationError()
+                }
+                throw error
+            }
+        }
+    }
+
+    func shutdown() async {
+        cancelIdleShutdown()
+        await acquireOperation()
+        defer { releaseOperation() }
+        cancelIdleShutdown()
+        gracefullyCloseCurrentSession()
+    }
+
+    private func finishRequest(for activeSession: LocalHaasWorkerSession) {
+        if shutdownAfterOperation {
+            shutdownAfterOperation = false
+            if session === activeSession {
+                gracefullyCloseCurrentSession()
+            }
+        } else {
+            scheduleIdleShutdown(for: activeSession)
+        }
+    }
+
+    private func obtainSession() throws -> (LocalHaasWorkerSession, Bool) {
+        if let existing = session, existing.isAlive {
+            return (existing, true)
+        }
+        if let stale = session {
+            terminateSession(stale)
+        }
+        return (try spawnFreshSession(), false)
+    }
+
+    private func spawnFreshSession() throws -> LocalHaasWorkerSession {
+        let created = try LocalHaasWorkerSession(
+            executable: executable,
+            scriptURL: scriptURL,
+            modelsURL: modelsURL,
+            idleTimeoutSeconds: workerIdleTimeoutSeconds
+        )
+        session = created
+        activeSessionBox.set(created)
+        return created
+    }
+
+    private func terminateSession(_ target: LocalHaasWorkerSession) {
+        if session === target {
+            session = nil
+            activeSessionBox.set(nil)
+            cancelIdleShutdown()
+        }
+        target.terminate()
+    }
+
+    private func gracefullyCloseCurrentSession() {
+        guard let active = session else { return }
+        session = nil
+        activeSessionBox.set(nil)
+        active.gracefulClose()
+    }
+
+    private func clearStateAfterImmediateTermination() {
+        cancelIdleShutdown()
+        session = nil
+    }
+
+    private func ensureMemoryPressureMonitoring() {
+        activeSessionBox.installMemoryPressureSourceIfNeeded {
+            let source = DispatchSource.makeMemoryPressureSource(
+                eventMask: [.warning, .critical],
+                queue: DispatchQueue.global(qos: .utility)
+            )
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                Task { await self.handleMemoryPressure() }
+            }
+            return source
+        }
+    }
+
+    private func handleMemoryPressure() {
+        cancelIdleShutdown()
+        if operationIsActive {
+            shutdownAfterOperation = true
+        } else {
+            gracefullyCloseCurrentSession()
+        }
+    }
+
+    private func scheduleIdleShutdown(for activeSession: LocalHaasWorkerSession) {
+        guard session === activeSession else { return }
+        cancelIdleShutdown()
+        let token = UUID()
+        idleShutdownToken = token
+        let gracePeriod = warmGracePeriod
+
+        idleShutdownTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: gracePeriod)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.idleShutdownTimerFired(token: token, expectedSession: activeSession)
+        }
+    }
+
+    private func idleShutdownTimerFired(token: UUID, expectedSession: LocalHaasWorkerSession) async {
+        guard idleShutdownToken == token else { return }
+        await acquireOperation()
+        defer { releaseOperation() }
+
+        guard idleShutdownToken == token, session === expectedSession else { return }
+        idleShutdownTask = nil
+        idleShutdownToken = nil
+        gracefullyCloseCurrentSession()
+    }
+
+    private func cancelIdleShutdown() {
+        guard idleShutdownTask != nil || idleShutdownToken != nil else { return }
+        idleShutdownTask?.cancel()
+        idleShutdownTask = nil
+        idleShutdownToken = nil
+    }
+
+    private func acquireOperation() async {
+        guard operationIsActive else {
+            operationIsActive = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            operationWaiters.append(.standard(continuation))
+        }
+    }
+
+    private func acquireCancellableOperation() async throws {
+        try Task.checkCancellation()
+        guard operationIsActive else {
+            operationIsActive = true
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                operationWaiters.append(.cancellable(id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelOperationWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelOperationWaiter(id: UUID) {
+        guard let index = operationWaiters.firstIndex(where: { $0.id == id }) else { return }
+        operationWaiters.remove(at: index).cancel()
+    }
+
+    private func releaseOperation() {
+        guard !operationWaiters.isEmpty else {
+            operationIsActive = false
+            return
+        }
+        operationWaiters.removeFirst().resume()
     }
 }

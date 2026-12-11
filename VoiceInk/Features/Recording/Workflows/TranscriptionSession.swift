@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(LLMkit)
 import LLMkit
+#endif
 import os
 
 /// Encapsulates a single recording-to-transcription lifecycle (streaming or file-based).

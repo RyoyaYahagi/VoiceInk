@@ -166,6 +166,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
         setupNotifications()
         createRecordingsDirectoryIfNeeded()
+        // Warm one unused Silero VAD context before the first recording starts.
+        RecordingSpeechGate.preload()
     }
 
     private func createRecordingsDirectoryIfNeeded() {
@@ -222,7 +224,11 @@ class VoiceInkEngine: NSObject, ObservableObject {
             if let audioURL, let transcription {
                 if !shouldCancelRecording {
                     modelContext.insert(transcription)
-                    try? modelContext.save()
+                    do {
+                        try modelContext.save()
+                    } catch {
+                        logger.error("Failed to save pending transcription: \(error, privacy: .public)")
+                    }
                     NotificationCenter.default.post(name: .transcriptionCreated, object: transcription)
 
                     await runPipeline(
@@ -444,11 +450,19 @@ class VoiceInkEngine: NSObject, ObservableObject {
                                     {
                                         return
                                     }
-                                    try? await self.serviceRegistry.fluidAudioTranscriptionService.loadModel(
-                                        for: fluidAudioModel)
+                                    do {
+                                        try await self.serviceRegistry.fluidAudioTranscriptionService.loadModel(
+                                            for: fluidAudioModel)
+                                    } catch {
+                                        self.logger.error("Failed to preload FluidAudio model: \(error, privacy: .public)")
+                                    }
                                 } else if let transcribeCppModel = currentModel as? TranscribeCppModel {
-                                    try? await self.serviceRegistry.transcribeCppTranscriptionService.loadModel(
-                                        for: transcribeCppModel)
+                                    do {
+                                        try await self.serviceRegistry.transcribeCppTranscriptionService.loadModel(
+                                            for: transcribeCppModel)
+                                    } catch {
+                                        self.logger.error("Failed to preload TranscribeCpp model: \(error, privacy: .public)")
+                                    }
                                 }
 
                             }
@@ -614,7 +628,11 @@ class VoiceInkEngine: NSObject, ObservableObject {
             contextStore?.vocabularyPreparation.finish()
             transcription.text = String(localized: "Transcription Failed: No model selected")
             transcription.transcriptionStatus = TranscriptionStatus.failed.rawValue
-            try? modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                logger.error("Failed to save failed transcription: \(error, privacy: .public)")
+            }
             recordingState = .idle
             activePipelineUseCase = .newSession
             return
@@ -999,5 +1017,4 @@ enum AudioFileMetadata {
         let seconds = CMTimeGetSeconds(duration)
         return seconds.isFinite ? seconds : 0
     }
-
 }

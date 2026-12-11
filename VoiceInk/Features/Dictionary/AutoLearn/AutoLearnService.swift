@@ -22,6 +22,7 @@ actor AutoLearnService {
     var samplingTask: Task<Void, Never>?
     var valueSampleInFlight = false
     var valueSampleRequested = false
+    var refreshedByValueChangeSinceLastSample = false
     private var deadlineTask: Task<Void, Never>?
     private var focusFinalizationTask: Task<Void, Never>?
     private var reviewTask: Task<Void, Never>?
@@ -299,45 +300,66 @@ actor AutoLearnService {
         await discardActiveSession()
     }
 
-    func pasteDidFinish(text: String, processID: pid_t?, app: AutoLearnAppIdentity = .unknown, commandPosted: Bool) async -> UInt64? {
+    func pasteDidFinish(
+        text: String,
+        processID: pid_t?,
+        app: AutoLearnAppIdentity = .unknown,
+        commandPosted: Bool,
+        shouldObserve: Bool = true
+    ) async -> UInt64? {
         guard isEnabled,
             isPrepared, !isRepairingData,
-            replacementStore != nil,
-            commandPosted,
-            let processID
+            replacementStore != nil
         else {
             return nil
         }
 
-        // Finalize the previous session after Command-V so Accessibility and
-        // SwiftData work do not delay the paste.
-        lifecycleGeneration &+= 1
-        let generation = lifecycleGeneration
-        let previousToken = resetObservation()
+        let action = AutoLearnPasteObservationPolicy.action(
+            isEnabled: isEnabled,
+            commandPosted: commandPosted,
+            sendKeyEnabled: !shouldObserve,
+            hasProcessID: processID != nil
+        )
 
-        guard lifecycleGeneration == generation, isEnabled else { return nil }
-
-        deadlineTask = Task { [weak self] in
+        switch action {
+        case .ignore:
+            return nil
+        case .finalizePreviousOnly:
+            // Advance the generation without cancelling in-flight persistence so
+            // any delayed capture from an earlier paste cannot arm after auto-send.
+            lifecycleGeneration &+= 1
+            let previousToken = resetObservation()
             if let previousToken {
-                // `finishSnapshot` drops the session, so the pending capture is
-                // cancelled before a new one can be started.
-                await self?.persistFinishedSession(token: previousToken)
+                deadlineTask = Task { [weak self] in
+                    await self?.persistFinishedSession(token: previousToken)
+                }
             }
-            await self?.beginObservation(
-                text: text,
-                processID: processID,
-                app: app,
-                generation: generation
-            )
-        }
-        return generation
-    }
+            return nil
+        case .finalizePreviousAndObserve:
+            guard let processID else { return nil }
+            // Finalize the previous session after Command-V so Accessibility and
+            // SwiftData work do not delay the paste.
+            lifecycleGeneration &+= 1
+            let generation = lifecycleGeneration
+            let previousToken = resetObservation()
 
-    func cancelForAutoSend(generation: UInt64) async {
-        guard isEnabled else { return }
-        guard lifecycleGeneration == generation else { return }
-        lifecycleGeneration &+= 1
-        await discardActiveSession()
+            guard lifecycleGeneration == generation, isEnabled else { return nil }
+
+            deadlineTask = Task { [weak self] in
+                if let previousToken {
+                    // `finishSnapshot` drops the session, so the pending capture is
+                    // cancelled before a new one can be started.
+                    await self?.persistFinishedSession(token: previousToken)
+                }
+                await self?.beginObservation(
+                    text: text,
+                    processID: processID,
+                    app: app,
+                    generation: generation
+                )
+            }
+            return generation
+        }
     }
 
     func shutdown() async {
@@ -404,6 +426,7 @@ actor AutoLearnService {
         focusFinalizationTask = nil
         samplingTask?.cancel()
         samplingTask = nil
+        refreshedByValueChangeSinceLastSample = false
         focusObserver.stop()
         activeToken = nil
         return token
@@ -517,7 +540,11 @@ actor AutoLearnService {
         while true {
             guard !Task.isCancelled, reviewGeneration == generation,
                 isEnabled, replacementStore != nil, manuallyRequested || reviewsAutomatically else {
-                try? await releaseAllClaimsToQueue()
+                do {
+                    try await releaseAllClaimsToQueue()
+                } catch {
+                    log(error, message: "Failed to release claimed Auto Learn corrections before stopping review")
+                }
                 finishReviewTask(generation: generation)
                 return
             }
@@ -571,7 +598,11 @@ actor AutoLearnService {
                     return
                 }
             } catch {
-                try? await releaseAllClaimsToQueue()
+                do {
+                    try await releaseAllClaimsToQueue()
+                } catch let releaseError {
+                    log(releaseError, message: "Failed to release claimed Auto Learn corrections after review error reviewID=\(reviewID)")
+                }
                 if !Task.isCancelled, !(error is CancellationError), reviewGeneration == generation {
                     AutoLearnSettings.recordFailure(error, defaults: defaults)
                 }

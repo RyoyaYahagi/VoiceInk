@@ -2,16 +2,13 @@ import SwiftUI
 
 struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
-    @EnvironmentObject var engine: VoiceInkEngine
-    @EnvironmentObject var recorderUIManager: RecorderUIManager
-    @EnvironmentObject var transcriptionModelManager: TranscriptionModelManager
-    @EnvironmentObject var whisperModelManager: WhisperModelManager
-    @EnvironmentObject var recordingShortcutManager: RecordingShortcutManager
+    // Keep action-only dependencies unsubscribed so recording or model updates do not re-evaluate the menu.
+    let engine: VoiceInkEngine
+    let recorderUIManager: RecorderUIManager
+    let transcriptionModelManager: TranscriptionModelManager
+    let mainWindowNavigation: MainWindowNavigation
+    let enhancementService: AIEnhancementService
     @EnvironmentObject var menuBarManager: MenuBarManager
-    @EnvironmentObject var mainWindowNavigation: MainWindowNavigation
-    @EnvironmentObject var updaterViewModel: UpdaterViewModel
-    @EnvironmentObject var enhancementService: AIEnhancementService
-    @EnvironmentObject var aiService: AIService
     @ObservedObject private var launchAtLoginManager = LaunchAtLoginManager.shared
     @ObservedObject private var modeManager = ModeManager.shared
     @ObservedObject var audioDeviceManager = AudioDeviceManager.shared

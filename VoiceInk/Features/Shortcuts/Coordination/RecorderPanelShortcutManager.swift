@@ -13,6 +13,7 @@ final class RecorderPanelShortcutManager: ObservableObject {
     private var recordingStateCancellable: AnyCancellable?
     private var observedSendKey: FinishAndSendKey
     private let visibleRecorderMonitor: ShortcutMonitor
+    private var registrationCache = RecorderPanelRegistrationCache()
 
     // Double-tap Escape handling
     private var firstEscapePressTime: Date? = nil
@@ -90,7 +91,7 @@ final class RecorderPanelShortcutManager: ObservableObject {
                 if isVisible {
                     self.refreshVisibleShortcuts(reason: "panel-visible")
                 } else {
-                    self.visibleRecorderMonitor.stop(reason: "panel-hidden")
+                    self.stopVisibleMonitorIfNeeded(reason: "panel-hidden")
                     self.resetEscapeState()
                 }
             }
@@ -113,9 +114,15 @@ final class RecorderPanelShortcutManager: ObservableObject {
         }
     }
 
+    private func stopVisibleMonitorIfNeeded(reason: String) {
+        guard registrationCache.lastRegistered != nil else { return }
+        visibleRecorderMonitor.stop(reason: reason)
+        registrationCache.clear()
+    }
+
     private func refreshVisibleShortcuts(reason: String) {
         guard recorderUIManager.isRecorderPanelVisible else {
-            visibleRecorderMonitor.stop(reason: "panel-hidden")
+            stopVisibleMonitorIfNeeded(reason: "panel-hidden")
             resetEscapeState()
             return
         }
@@ -146,7 +153,14 @@ final class RecorderPanelShortcutManager: ObservableObject {
         let reservedShortcuts = Array(ShortcutStore.shortcuts(for: reservedActions).values)
             + shortcuts.filter { $0.key != .cancelRecorder && $0.key != .recorderPanelEscape }.map(\.value)
 
-        visibleRecorderMonitor.start(
+        let candidate = RecorderPanelShortcutRegistration(
+            shortcuts: shortcuts,
+            reservedShortcuts: Set(reservedShortcuts)
+        )
+        // Skip synchronous tap-thread re-registration when state changes do not alter bindings.
+        guard registrationCache.needsRegistration(for: candidate) else { return }
+
+        let started = visibleRecorderMonitor.start(
             shortcuts: shortcuts,
             reservedShortcuts: reservedShortcuts,
             onShortcutDown: { [weak self] action, _ in
@@ -155,6 +169,7 @@ final class RecorderPanelShortcutManager: ObservableObject {
             onShortcutUp: { _, _ in },
             reason: reason
         )
+        registrationCache.recordRegistered(started ? candidate : nil)
     }
 
     private func handleRecorderPanelShortcut(_ action: ShortcutAction) async {
@@ -273,6 +288,7 @@ final class RecorderPanelShortcutManager: ObservableObject {
         visibilityTask?.cancel()
         recordingStateCancellable?.cancel()
         visibleRecorderMonitor.stop(reason: "deinit")
+        registrationCache.clear()
         resetEscapeState()
     }
 

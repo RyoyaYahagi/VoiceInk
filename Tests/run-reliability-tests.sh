@@ -2,7 +2,7 @@
 # Offline tests against production storage/recovery code. Fakes replace cloud/model calls.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TEMP="$(mktemp -d /tmp/voiceink-reliability.XXXXXX)"
+TEMP="$(mktemp -d "${TMPDIR:-/tmp}/voiceink-reliability.XXXXXX")"
 trap 'rm -rf "$TEMP"' EXIT
 swiftc -parse-as-library -O \
     "$ROOT/VoiceInk/Features/Recording/Workflows/TranscriptionReliability.swift" \

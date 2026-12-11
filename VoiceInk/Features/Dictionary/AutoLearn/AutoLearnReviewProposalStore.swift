@@ -287,17 +287,17 @@ actor AutoLearnReviewProposalStore {
 
     func dismiss(_ suggestion: AutoLearnSuggestion) throws {
         guard let dismissed = try matching(suggestion) else { return }
+        let snapshot = corrections
         let sources = Set(dismissed.originals.map { WordReplacementVariants.key(for: $0.text) })
         let updatedPairs = dismissedPairs.union(correctionPairs(for: sources))
-        try write(updatedPairs.sorted(), to: dismissedPairsFileURL)
-        dismissedPairs = updatedPairs
         for index in corrections.indices {
             let destination = corrections[index].replacementText
             corrections[index].originals.removeAll {
                 updatedPairs.contains(Self.correctionKey(source: $0.text, destination: destination))
             }
         }
-        try? save()
+        // 保存失敗時にメモリと dismissedPairs ファイルが不整合にならないようロールバック経路を使う。
+        try saveChanges(restoring: snapshot, dismissedPairs: updatedPairs)
     }
 
     private func correctionPairs(for sources: Set<String>, excluding replacement: String? = nil) -> Set<String> {

@@ -7,7 +7,7 @@ LOCAL_CODESIGN_IDENTITY ?= Apple Development
 APP_OUTPUT_DIR ?= $(HOME)/Downloads
 RUN_APP_NAME ?= VoiceInk
 
-.PHONY: all clean whisper setup build local check healthcheck help dev run release release-setup personal-dmg package-dmg
+.PHONY: all clean whisper setup build local check healthcheck help dev run release release-setup personal-dmg package-dmg test test-offline test-python
 
 # Default target
 all: check build
@@ -127,6 +127,29 @@ release: whisper
 release-setup:
 	@./scripts/setup-release-notarization.sh
 
+# Offline test suites (UI/Accessibility and real-model smoke tests remain opt-in scripts)
+OFFLINE_SWIFT_TESTS := \
+	Tests/run-auto-learn-app-health-tests.sh \
+	Tests/run-auto-learn-correction-diff-tests.sh \
+	Tests/run-auto-learn-storage-tests.sh \
+	Tests/run-auto-learn-web-focus-tests.sh \
+	Tests/run-local-haas-defaults-tests.sh \
+	Tests/run-local-haas-runtime-tests.sh \
+	Tests/run-output-filter-tests.sh \
+	Tests/run-reliability-tests.sh
+
+test-python:
+	python3 -m unittest discover -s Tests -p 'test_*.py' -v
+
+test-offline: test-python
+	@set -eu; \
+	for script in $(OFFLINE_SWIFT_TESTS); do \
+		echo "==> $$script"; \
+		bash "$$script"; \
+	done
+
+test: test-offline
+
 # Cleanup
 clean:
 	@echo "Cleaning build artifacts..."
@@ -148,5 +171,8 @@ help:
 	@echo "  release            Build DMG and Appcast using release-notes/<version>.html"
 	@echo "  release-setup      Store notarization credentials in Keychain"
 	@echo "  all                Run full build process (default)"
+	@echo "  test               Run offline Python and Swift test suites (alias for test-offline)"
+	@echo "  test-offline       Run offline Python and Swift unit tests"
+	@echo "  test-python        Run offline Python unit tests (Linux/macOS)"
 	@echo "  clean              Remove build artifacts"
 	@echo "  help               Show this help message"

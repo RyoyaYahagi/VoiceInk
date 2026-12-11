@@ -4,18 +4,15 @@ import SwiftUI
 
 @MainActor
 struct SettingsView: View {
-    @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var updaterViewModel: UpdaterViewModel
     @EnvironmentObject private var menuBarManager: MenuBarManager
     @EnvironmentObject private var recordingShortcutManager: RecordingShortcutManager
     @EnvironmentObject private var recorderUIManager: RecorderUIManager
-    @EnvironmentObject private var transcriptionModelManager: TranscriptionModelManager
-    @EnvironmentObject private var enhancementService: AIEnhancementService
     @ObservedObject private var launchAtLoginManager = LaunchAtLoginManager.shared
-    @ObservedObject private var mediaController = MediaController.shared
-    @ObservedObject private var playbackController = PlaybackController.shared
     @AppStorage(OnboardingSettings.completedV2Key) private var hasCompletedOnboardingV2 = true
+    #if !LOCAL_BUILD
     @AppStorage("enableAnnouncements") private var enableAnnouncements = true
+    #endif
     @AppStorage("restoreClipboardAfterPaste") private var restoreClipboardAfterPaste = true
     @AppStorage("clipboardRestoreDelay") private var clipboardRestoreDelay = 2.0
     @AppStorage(SmartPunctuation.settingsKey) private var smartPunctuationEnabled = false
@@ -29,7 +26,6 @@ struct SettingsView: View {
     @State private var showResetOnboardingAlert = false
     @State private var showLanguageRestartAlert = false
     @State private var cancelRecordingShortcutRecorderResetID = 0
-    @State private var isImportingSettings = false
 
     @State private var isRestoreClipboardExpanded = false
 
@@ -258,62 +254,28 @@ struct SettingsView: View {
                     ))
                     .help("Checks for updates in the background while VoiceInk is running.")
 
-                Toggle("Show Announcements", isOn: $enableAnnouncements)
-                    .onChange(of: enableAnnouncements) { _, newValue in
-                        if newValue {
-                            AnnouncementsService.shared.start()
-                        } else {
-                            AnnouncementsService.shared.stop()
+                #if !LOCAL_BUILD
+                    // 個人ビルドでは上流告知通信を停止しているため設定トグルも表示しない。
+                    Toggle("Show Announcements", isOn: $enableAnnouncements)
+                        .onChange(of: enableAnnouncements) { _, newValue in
+                            if newValue {
+                                AnnouncementsService.shared.start()
+                            } else {
+                                AnnouncementsService.shared.stop()
+                            }
                         }
-                    }
+                #endif
 
                 Button("Reset Onboarding") {
                     showResetOnboardingAlert = true
                 }
             }
 
-            Section {
-                LabeledContent("Export Settings") {
-                    Button("Export") {
-                        Task {
-                            await ImportExportService.shared.exportSettings(
-                                enhancementService: enhancementService,
-                                recordingShortcutManager: recordingShortcutManager,
-                                menuBarManager: menuBarManager,
-                                mediaController: mediaController,
-                                playbackController: playbackController,
-                                recorderUIManager: recorderUIManager,
-                                modelContext: modelContext
-                            )
-                        }
-                    }
-                }
-
-                LabeledContent("Import Settings") {
-                    Button("Import") {
-                        guard !isImportingSettings else { return }
-                        isImportingSettings = true
-                        Task { @MainActor in
-                            defer { isImportingSettings = false }
-                            await ImportExportService.shared.importSettings(
-                                enhancementService: enhancementService,
-                                recordingShortcutManager: recordingShortcutManager,
-                                menuBarManager: menuBarManager,
-                                mediaController: mediaController,
-                                playbackController: playbackController,
-                                recorderUIManager: recorderUIManager,
-                                modelContext: modelContext,
-                                transcriptionModelManager: transcriptionModelManager
-                            )
-                        }
-                    }
-                    .disabled(isImportingSettings)
-                }
-            } header: {
-                Text("Backup")
-            } footer: {
-                Text("Export all settings, or choose specific categories when importing a backup.")
-            }
+            SettingsBackupSection(
+                recordingShortcutManager: recordingShortcutManager,
+                menuBarManager: menuBarManager,
+                recorderUIManager: recorderUIManager
+            )
 
             Section("Diagnostics") {
                 DiagnosticsSettingsView()
@@ -352,6 +314,63 @@ struct SettingsView: View {
         }
         .labelsHidden()
         .fixedSize()
+    }
+}
+
+// Isolate backup-only ObservableObject subscriptions from the main SettingsView form.
+@MainActor
+private struct SettingsBackupSection: View {
+    @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var transcriptionModelManager: TranscriptionModelManager
+    @EnvironmentObject private var enhancementService: AIEnhancementService
+    let recordingShortcutManager: RecordingShortcutManager
+    let menuBarManager: MenuBarManager
+    let recorderUIManager: RecorderUIManager
+    @State private var isImportingSettings = false
+
+    var body: some View {
+        Section {
+            LabeledContent("Export Settings") {
+                Button("Export") {
+                    Task {
+                        await ImportExportService.shared.exportSettings(
+                            enhancementService: enhancementService,
+                            recordingShortcutManager: recordingShortcutManager,
+                            menuBarManager: menuBarManager,
+                            mediaController: MediaController.shared,
+                            playbackController: PlaybackController.shared,
+                            recorderUIManager: recorderUIManager,
+                            modelContext: modelContext
+                        )
+                    }
+                }
+            }
+
+            LabeledContent("Import Settings") {
+                Button("Import") {
+                    guard !isImportingSettings else { return }
+                    isImportingSettings = true
+                    Task { @MainActor in
+                        defer { isImportingSettings = false }
+                        await ImportExportService.shared.importSettings(
+                            enhancementService: enhancementService,
+                            recordingShortcutManager: recordingShortcutManager,
+                            menuBarManager: menuBarManager,
+                            mediaController: MediaController.shared,
+                            playbackController: PlaybackController.shared,
+                            recorderUIManager: recorderUIManager,
+                            modelContext: modelContext,
+                            transcriptionModelManager: transcriptionModelManager
+                        )
+                    }
+                }
+                .disabled(isImportingSettings)
+            }
+        } header: {
+            Text("Backup")
+        } footer: {
+            Text("Export all settings, or choose specific categories when importing a backup.")
+        }
     }
 }
 

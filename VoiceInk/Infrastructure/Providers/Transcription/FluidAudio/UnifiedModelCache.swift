@@ -76,6 +76,23 @@ final class UnifiedModelCache<Manager: UnifiedModel> {
         }
     }
 
+    func evict() async {
+        // Wait for any active recording to release the manager before tearing down its model state.
+        await access.lock()
+        defer { access.unlock() }
+        guard let existingTask = modelTask else { return }
+        modelTask = nil
+        existingTask.cancel()
+        if let loaded = try? await existingTask.value {
+            await loaded.cleanup()
+            logger.notice("Unified \(String(describing: Manager.self), privacy: .public) evicted")
+        }
+    }
+
+    func clearAll() async {
+        await evict()
+    }
+
     private func reset(_ usedManager: Manager) async throws {
         do {
             try await usedManager.reset()
