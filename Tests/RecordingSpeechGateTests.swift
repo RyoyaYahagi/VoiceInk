@@ -42,6 +42,8 @@ struct RecordingSpeechGateTests {
         RecordingSpeechGate.preload()
         let file = try AVAudioFile(forReading: URL(fileURLWithPath: CommandLine.arguments[1]))
         precondition(file.processingFormat.sampleRate == 16_000 && file.processingFormat.channelCount == 1)
+        // Guard against 0-frame WAV inputs before AVAudioFile.read(into:) throws opaque AVFAudio Code=-50.
+        precondition(file.length > 0, "Input speech WAV has no audio frames: \(CommandLine.arguments[1])")
         let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
         try file.read(into: buffer)
         let speechSamples = Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
