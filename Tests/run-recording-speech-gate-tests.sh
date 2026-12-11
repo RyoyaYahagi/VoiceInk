@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FRAMEWORK="${WHISPER_FRAMEWORK_DIR:-$HOME/VoiceInk-Dependencies/whisper.cpp/build-apple/whisper.xcframework/macos-arm64_x86_64}"
-TEMP="$(mktemp -d /tmp/voiceink-speech-gate.XXXXXX)"
+TEMP="$(mktemp -d "${TMPDIR:-/tmp}/voiceink-speech-gate.XXXXXX")"
 trap 'rm -rf "$TEMP"' EXIT
 APP="$TEMP/VoiceInkGateTests.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
