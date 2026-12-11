@@ -8,6 +8,7 @@ trap 'rm -rf "$TEMP"' EXIT
 swiftc -module-cache-path "$TEMP/module-cache" -parse-as-library \
     "$ROOT/VoiceInk/Infrastructure/SystemIntegration/Accessibility/AccessibilityFocusReader.swift" \
     "$ROOT/VoiceInk/Infrastructure/SystemIntegration/Accessibility/AccessibilityTextReader.swift" \
+    "$ROOT/VoiceInk/Infrastructure/SystemIntegration/Accessibility/AccessibilityTextReader+Fork.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/AutoLearnWebFocusResolver.swift" \
     "$ROOT/VoiceInk/App/Configuration/AutoLearnSettings.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/Workflows/WordReplacementVariants.swift" \
@@ -16,6 +17,7 @@ swiftc -module-cache-path "$TEMP/module-cache" -parse-as-library \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/AutoLearnTypes.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/AutoLearnAXRuntime.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/FinalSnapshotDiffEngine.swift" \
+    "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/FinalSnapshotDiffEngine+Fork.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/CorrectionDiffEngine.swift" \
     "$ROOT/Tests/AutoLearnWebEditorE2ETests.swift" -o "$TEMP/tests"
 "$TEMP/tests"

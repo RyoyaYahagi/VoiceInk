@@ -35,12 +35,7 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            LocalRecoverySettingsView()
-            DictionaryAutomaticBackupSettings()
-            Section {
-                ProviderUsageView()
-                EstimatedCostView()
-            }
+            ForkSettingsSections()
             Section {
                 LabeledContent("Primary Shortcut") {
                     HStack(spacing: 8) {

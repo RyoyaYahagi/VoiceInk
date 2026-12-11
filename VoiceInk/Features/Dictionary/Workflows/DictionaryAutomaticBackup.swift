@@ -20,8 +20,7 @@ final class DictionaryAutomaticBackup: ObservableObject {
 
     var enabled: Bool { UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true }
     var defaultFolder: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("\(AppPaths.appSupportFolderName)/DictionaryBackups", isDirectory: true)
+        AppDirectories.data.appendingPathComponent("DictionaryBackups", isDirectory: true)
     }
 
     func start(context: ModelContext) {

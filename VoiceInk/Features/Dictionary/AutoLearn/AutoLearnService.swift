@@ -5,8 +5,8 @@ import SwiftData
 actor AutoLearnService {
     static let shared = AutoLearnService()
 
-    private let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "AutoLearn")
-    private let accessibilityRuntime = AutoLearnAXRuntime()
+    let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "AutoLearn")
+    let accessibilityRuntime = AutoLearnAXRuntime()
     private let focusObserver = AutoLearnFocusObserver()
     private let pendingQueue: AutoLearnPendingQueue
     private let reviewProposalStore: AutoLearnReviewProposalStore
@@ -14,14 +14,14 @@ actor AutoLearnService {
     private var suggestionsDidChange: @MainActor @Sendable ([AutoLearnSuggestion]) -> Void = { _ in }
 
     private var replacementStore: WordReplacementStore?
-    private var lifecycleGeneration: UInt64 = 0
+    var lifecycleGeneration: UInt64 = 0
     private var snapshotCancellationGeneration: UInt64 = 0
-    private var activeToken: AutoLearnPasteToken?
-    private var modelContainer: ModelContainer?
+    var activeToken: AutoLearnPasteToken?
+    var modelContainer: ModelContainer?
     private var appByToken: [AutoLearnPasteToken: AutoLearnAppIdentity] = [:]
-    private var samplingTask: Task<Void, Never>?
-    private var valueSampleInFlight = false
-    private var valueSampleRequested = false
+    var samplingTask: Task<Void, Never>?
+    var valueSampleInFlight = false
+    var valueSampleRequested = false
     private var deadlineTask: Task<Void, Never>?
     private var focusFinalizationTask: Task<Void, Never>?
     private var reviewTask: Task<Void, Never>?
@@ -357,77 +357,6 @@ actor AutoLearnService {
         }
     }
 
-    /// 入力欄の値が変わったら読み直す。打鍵ごとに通知が来るため、
-    /// 読み取り中に届いた通知は 1 回分の読み直しにまとめる。
-    func valueMayHaveChanged(token: AutoLearnPasteToken) async {
-        guard AutoLearnSettings.isEnabled, activeToken == token else { return }
-        guard !valueSampleInFlight else {
-            valueSampleRequested = true
-            return
-        }
-        valueSampleInFlight = true
-        defer { valueSampleInFlight = false }
-        repeat {
-            valueSampleRequested = false
-            guard await sampleSnapshotIfActive(token: token) else { return }
-        } while valueSampleRequested
-    }
-
-    /// 以前は監視できていたアプリで続けて失敗しているときは、その旨を伝える。
-    /// アプリの更新で読み取り方が変わった可能性に利用者が気づけるようにするため。
-    private static func captureFailureTitle(app: AutoLearnAppIdentity, health: AutoLearnAppHealthStatus) -> String {
-        guard case .stoppedWorking(_, let previous, let current) = health else {
-            return "この入力欄では自動学習できません。誤認識した語は手動で登録できます。"
-        }
-        let update = previous.flatMap { previous in current.map { "（\(previous) → \($0) の更新後から）" } } ?? ""
-        return "\(app.appName) で自動学習ができなくなっています\(update)。誤認識した語は手動で登録できます。"
-    }
-
-    /// Web 系エディタ（Chromium / Electron）は貼り付けの反映や
-    /// アクセシビリティツリーの構築が遅れることがあり、初回の読み取りで
-    /// 貼り付けた文字列が見つからない場合がある。その場合だけ少し待って読み直す。
-    /// 途中で次の貼り付けなどが始まったら nil を返す。
-    private func capturePastedTextWithRetry(
-        text: String,
-        processID: pid_t,
-        generation: UInt64
-    ) async -> AutoLearnCaptureOutcome? {
-        let retryableReasons: Set<String> = ["pasted-range-invalid", "focused-text-reading-unavailable"]
-        var outcome = await accessibilityRuntime.capturePastedText(text: text, processID: processID)
-        for delay in AutoLearnLimits.captureRetryDelaysNanoseconds {
-            guard case .rejected(let reason) = outcome, retryableReasons.contains(reason) else { break }
-            guard await sleep(nanoseconds: delay),
-                !Task.isCancelled,
-                lifecycleGeneration == generation,
-                AutoLearnSettings.isEnabled
-            else { return nil }
-            logger.notice("Auto Learn capture retry after reason=\(reason, privacy: .public)")
-            outcome = await accessibilityRuntime.capturePastedText(text: text, processID: processID)
-        }
-        return outcome
-    }
-
-    /// 見張り中、入力欄のテキストを定期的に読み直して控えておく。
-    /// Web 系アプリで確定時までに要素が読めなくなる場合の保険。
-    private func startSnapshotSampling(token: AutoLearnPasteToken) {
-        samplingTask?.cancel()
-        samplingTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let interval = AutoLearnLimits.snapshotSamplingIntervalNanoseconds
-                guard await self.sleep(nanoseconds: interval) else { return }
-                guard await self.sampleSnapshotIfActive(token: token) else { return }
-            }
-        }
-    }
-
-    /// 1 回分の読み直し。セッションが続いていれば true を返す。
-    private func sampleSnapshotIfActive(token: AutoLearnPasteToken) async -> Bool {
-        guard activeToken == token, AutoLearnSettings.isEnabled else { return false }
-        await accessibilityRuntime.refreshSnapshot(token: token)
-        return true
-    }
-
     private func beginObservation(
         text: String,
         processID: pid_t,
@@ -440,38 +369,12 @@ actor AutoLearnService {
             isEnabled
         else { return }
 
-        let token: AutoLearnPasteToken
-        switch await capturePastedTextWithRetry(text: text, processID: processID, generation: generation) {
-        case nil:
-            return
-        case .rejected(let reason):
-            let health = await MainActor.run {
-                AutoLearnStatsStore.shared.recordCaptureFailure(reason: reason, app: app)
-            }
-            if case .stoppedWorking(let failures, let previous, let current) = health {
-                logger.notice(
-                    "Auto Learn stopped working app=\(app.appID, privacy: .public) consecutiveFailures=\(failures, privacy: .public) previousVersion=\(previous ?? "-", privacy: .public) currentVersion=\(current ?? "-", privacy: .public)"
-                )
-            }
-            guard lifecycleGeneration == generation, !Task.isCancelled, AutoLearnSettings.isEnabled,
-                UserDefaults.standard.object(forKey: "VoiceInkManualCorrectionHint") as? Bool ?? true,
-                let modelContainer else { return }
-            await MainActor.run {
-                NotificationManager.shared.showNotification(
-                    title: Self.captureFailureTitle(app: app, health: health),
-                    type: .warning, duration: 15,
-                    actionButton: ("修正を登録", {
-                        DictionaryQuickAddManager.shared.show(modelContainer: modelContainer, initialMode: .replacement)
-                    })
-                )
-            }
-            return
-        case .armed(let armedToken):
-            await MainActor.run {
-                AutoLearnStatsStore.shared.recordObservationArmed(app: app)
-            }
-            token = armedToken
-        }
+        guard let token = await captureAndReportObservation(
+            text: text,
+            processID: processID,
+            app: app,
+            generation: generation
+        ) else { return }
 
         guard lifecycleGeneration == generation,
             !Task.isCancelled,
@@ -528,9 +431,7 @@ actor AutoLearnService {
         let snapshot = await accessibilityRuntime.finishSnapshot(token: token)
         let identity = appByToken.removeValue(forKey: token)
         guard snapshotCancellationGeneration == cancellationGeneration else { return }
-        if case .skipped(let reason) = snapshot, let identity {
-            await MainActor.run { AutoLearnStatsStore.shared.recordFieldReadFailure(reason: reason, app: identity) }
-        }
+        await recordFieldReadFailureIfNeeded(snapshot: snapshot, app: identity)
         await persistSnapshot(snapshot, app: identity)
     }
 
@@ -575,9 +476,7 @@ actor AutoLearnService {
         do {
             let insertedCount = try await pendingQueue.enqueue(candidates)
             if insertedCount > 0 {
-                if let identity {
-                    await MainActor.run { AutoLearnStatsStore.shared.recordCandidatesQueued(insertedCount, app: identity) }
-                }
+                await recordCandidatesQueuedIfNeeded(count: insertedCount, app: identity)
                 notifyReviewStateChanged()
                 logger.notice(
                     "Queued \(insertedCount, privacy: .public) Auto Learn candidate(s) for review"
@@ -739,7 +638,7 @@ actor AutoLearnService {
         )
     }
 
-    private func sleep(nanoseconds: UInt64) async -> Bool {
+    func sleep(nanoseconds: UInt64) async -> Bool {
         do {
             try await Task.sleep(nanoseconds: nanoseconds)
             return true
