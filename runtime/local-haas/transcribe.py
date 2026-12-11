@@ -31,6 +31,7 @@ def read_wave(path):
             if size % 2: stream.seek(1, 1)
             if fmt is not None and audio is not None: break
     if fmt is None or audio is None: raise ValueError('Missing WAVE data')
+    if len(fmt) < 16: raise ValueError('Truncated WAVE format')
     kind, channels, rate, _, _, bits = struct.unpack_from('<HHIIHH', fmt)
     if kind == 0xfffe and len(fmt) >= 40: kind = struct.unpack_from('<H', fmt, 24)[0]
     if channels < 1 or rate < 1: raise ValueError('Invalid WAVE format')
