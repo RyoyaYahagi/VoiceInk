@@ -3,7 +3,9 @@
 No model code is executed and no download occurs at runtime. Original characters,
 including existing punctuation and whitespace, are copied without modification.
 """
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -39,6 +41,63 @@ def insert_predictions(text, cleaned, positions, labels):
     return ''.join(char + insertions.get(i+1, '') for i, char in enumerate(text))
 
 
+def _optimized_cache_path(directory, model_path, ort_version):
+    stat = model_path.stat()
+    fingerprint = f'{stat.st_size}:{stat.st_mtime_ns}:{ort_version}'.encode('utf-8')
+    key = hashlib.sha256(fingerprint).hexdigest()[:16]
+    return directory / '.ort-cache' / f'model_quantized.{key}.onnx'
+
+
+def _make_session_options(ort):
+    options = ort.SessionOptions()
+    # Single-stream inference gains nothing from inter-op parallelism and avoids extra thread pools.
+    options.inter_op_num_threads = 1
+    # Cap intra-op threads to half the logical cores (within 1..4) to avoid efficiency-core contention.
+    options.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+    return options
+
+
+def _create_session(ort, directory, model_path):
+    cache_path = _optimized_cache_path(directory, model_path, getattr(ort, '__version__', 'unknown'))
+    if cache_path.is_file() and cache_path.stat().st_size > 0:
+        options = _make_session_options(ort)
+        # Skip graph optimization passes because the cached file is already optimized for this ORT version.
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        try:
+            return ort.InferenceSession(
+                str(cache_path), sess_options=options, providers=['CPUExecutionProvider']
+            )
+        except Exception:
+            try:
+                cache_path.unlink()
+            except OSError:
+                pass
+
+    options = _make_session_options(ort)
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    tmp_path = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        # Write via a PID-scoped temp file so interrupted runs never leave a partial cache.
+        tmp_path = cache_path.with_name(f'{cache_path.name}.{os.getpid()}.tmp')
+        options.optimized_model_filepath = str(tmp_path)
+    except OSError:
+        tmp_path = None
+
+    session = ort.InferenceSession(
+        str(model_path), sess_options=options, providers=['CPUExecutionProvider']
+    )
+    if tmp_path is not None and tmp_path.is_file():
+        try:
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return session
+
+
 class Punctuator:
     def __init__(self, model_directory):
         import numpy as np
@@ -48,10 +107,12 @@ class Punctuator:
         directory = Path(model_directory)
         self.np = np
         self.tokenizer = Tokenizer.from_file(str(directory / 'tokenizer.json'))
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 4
-        self.session = ort.InferenceSession(str(directory / 'onnx/model_quantized.onnx'),
-            sess_options=options, providers=['CPUExecutionProvider'])
+        self.session = _create_session(ort, directory, directory / 'onnx/model_quantized.onnx')
+        # Cache input metadata once because the ONNX graph signature is fixed for the session lifetime.
+        self._input_names = tuple(item.name for item in self.session.get_inputs())
+        for name in self._input_names:
+            if name not in ('input_ids', 'attention_mask'):
+                raise ValueError('Unsupported ONNX input')
         self.id2label = json.loads((directory / 'config.json').read_text())['id2label']
         self.lock = threading.Lock()
         self.bos = self.tokenizer.token_to_id('<bos>')
@@ -66,10 +127,9 @@ class Punctuator:
             end = min(start + 400, len(encoded.ids))
             ids = self.np.array([[self.bos] + encoded.ids[start:end] + [self.eos]], dtype=self.np.int64)
             feed = {}
-            for item in self.session.get_inputs():
-                if item.name == 'input_ids': feed[item.name] = ids
-                elif item.name == 'attention_mask': feed[item.name] = self.np.ones_like(ids)
-                else: raise ValueError('Unsupported ONNX input')
+            for name in self._input_names:
+                if name == 'input_ids': feed[name] = ids
+                elif name == 'attention_mask': feed[name] = self.np.ones_like(ids)
             predicted = self.session.run(None, feed)[0][0, 1:-1].argmax(-1).tolist()
             keep_to = end if end == len(encoded.ids) else end - 50
             for k in range(start, keep_to):

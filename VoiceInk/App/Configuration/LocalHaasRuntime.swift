@@ -12,11 +12,17 @@ final class LocalHaasRuntime: ObservableObject {
     let runtimeURL: URL
     let modelsURL: URL
     private let store: LocalHaasModelStore
+    private let worker: LocalHaasWorker
     private var verifiedThisLaunch = false
     private var installTask: Task<Void, Error>?
-    private var requests: [UUID: LocalHaasProcess] = [:]
+    private var preverifyTask: Task<Void, Never>?
 
-    init(runtimeURL: URL? = nil, modelsURL: URL? = nil, session: URLSession = .shared) {
+    init(
+        runtimeURL: URL? = nil,
+        modelsURL: URL? = nil,
+        session: URLSession = .shared,
+        warmGracePeriod: Duration = LocalHaasWorker.defaultWarmGracePeriod
+    ) {
         self.runtimeURL = runtimeURL ?? Bundle.main.resourceURL!.appendingPathComponent("LocalHaas")
         self.modelsURL = modelsURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(Bundle.main.bundleIdentifier ?? "VoiceInk")
@@ -24,6 +30,12 @@ final class LocalHaasRuntime: ObservableObject {
         let manifest = try? Data(contentsOf: self.runtimeURL.appendingPathComponent("models.json"))
         let files = manifest.flatMap { try? JSONDecoder().decode([LocalHaasModelFile].self, from: $0) } ?? []
         self.store = LocalHaasModelStore(root: self.modelsURL, files: files, session: session)
+        self.worker = LocalHaasWorker(
+            executable: self.runtimeURL.appendingPathComponent("python/bin/python3.13"),
+            scriptURL: self.runtimeURL.appendingPathComponent("transcribe.py"),
+            modelsURL: self.modelsURL,
+            warmGracePeriod: warmGracePeriod
+        )
         totalFiles = files.count
     }
 
@@ -37,7 +49,28 @@ final class LocalHaasRuntime: ObservableObject {
         if !isDownloading { isReady = hasBundledRuntime && installed }
     }
 
+    /// Pre-hashes installed models in the background after launch so the first dictation skips SHA-256 latency.
+    func preverifyIfSelected(defaults: UserDefaults = .standard) {
+        guard defaults.string(forKey: "CurrentTranscriptionModel") == LocalHaasSettings.selectionKey,
+            hasBundledRuntime, !verifiedThisLaunch, preverifyTask == nil, installTask == nil
+        else { return }
+        let store = self.store
+        preverifyTask = Task.detached(priority: .utility) { [weak self] in
+            let verified = (try? await store.verifyInstalled()) ?? false
+            await MainActor.run {
+                guard let self else { return }
+                self.preverifyTask = nil
+                if verified {
+                    self.isReady = true
+                    self.verifiedThisLaunch = true
+                }
+            }
+        }
+    }
+
     func prepare() async throws {
+        // Reuse an in-flight background preverification instead of hashing the same files twice.
+        if let preverifyTask { await preverifyTask.value }
         if let installTask { try await installTask.value; return }
         guard hasBundledRuntime else {
             errorMessage = LocalHaasError.runtimeMissing.localizedDescription
@@ -72,27 +105,26 @@ final class LocalHaasRuntime: ObservableObject {
 
     func stopAll() {
         cancelDownload()
-        requests.values.forEach { $0.cancel() }
+        preverifyTask?.cancel()
+        preverifyTask = nil
+        worker.terminateImmediately()
     }
 
     func transcribe(audioURL: URL, timeout: TimeInterval) async throws -> String {
         try await prepare()
         try Task.checkCancellation()
-        let ticket = LocalHaasProcess()
-        let id = UUID()
-        requests[id] = ticket
-        defer { requests.removeValue(forKey: id) }
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("haas-\(id)")
-        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let data = try await ticket.run(executable: runtimeURL.appendingPathComponent("python/bin/python3.13"),
-            arguments: ["-I", "-B", runtimeURL.appendingPathComponent("transcribe.py").path,
-                        "--models", modelsURL.path, "--audio", audioURL.path],
-            output: temporary.appendingPathComponent("result.json"), timeout: timeout)
-        struct Result: Decodable { let text: String; let punctuation: String }
+        let data = try await worker.transcribe(audioURL: audioURL, timeout: timeout)
+        struct Result: Decodable {
+            let text: String?
+            let punctuation: String?
+            let error: String?
+        }
         let result = try JSONDecoder().decode(Result.self, from: data)
-        guard ["applied", "unchanged"].contains(result.punctuation) else { throw LocalHaasError.workerFailed }
-        return result.text
+        guard result.error == nil,
+            let text = result.text,
+            let punctuation = result.punctuation,
+            ["applied", "unchanged"].contains(punctuation)
+        else { throw LocalHaasError.workerFailed }
+        return text
     }
 }
