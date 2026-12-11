@@ -1,4 +1,5 @@
 import Atomics
+import Dispatch
 import Foundation
 import SwiftUI
 import ZIPFoundation
@@ -100,6 +101,8 @@ class WhisperModelManager: ObservableObject {
     @Published var loadedWhisperModel: WhisperModelFile?
     @Published var isModelLoading = false
     private var activeDownloadTasks: [String: Task<Void, Never>] = [:]
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     let modelsDirectory: URL
     let whisperPrompt = WhisperPrompt()
@@ -116,6 +119,44 @@ class WhisperModelManager: ObservableObject {
 
     init(modelsDirectory: URL) {
         self.modelsDirectory = modelsDirectory
+        setupLifecycleObservers()
+    }
+
+    deinit {
+        memoryPressureSource?.cancel()
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func setupLifecycleObservers() {
+        // Match OfflineTranscribeCppService so stale Whisper contexts are released on model switch or memory pressure.
+        let observer = NotificationCenter.default.addObserver(
+            forName: .didChangeModel,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let selectedModelName = notification.userInfo?["modelName"] as? String else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let loadedName = self.loadedWhisperModel?.name, loadedName != selectedModelName {
+                    self.unloadModel()
+                }
+            }
+        }
+        notificationObservers.append(observer)
+
+        let pressureSource = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        pressureSource.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.unloadModel()
+            }
+        }
+        pressureSource.resume()
+        memoryPressureSource = pressureSource
     }
 
     // MARK: - Model Directory Management
@@ -477,10 +518,15 @@ class WhisperModelManager: ObservableObject {
     }
 
     func unloadModel() {
+        // Detach state synchronously so a subsequent loadModel cannot be clobbered by an in-flight release task.
+        let contextToRelease = whisperContext
+        whisperContext = nil
+        loadedWhisperModel = nil
+        isModelLoaded = false
+        guard let contextToRelease else { return }
         Task {
-            await whisperContext?.releaseResources()
-            whisperContext = nil
-            isModelLoaded = false
+            await contextToRelease.releaseResources()
+            logger.notice("Whisper model unloaded")
         }
     }
 
@@ -501,9 +547,11 @@ class WhisperModelManager: ObservableObject {
     /// Does NOT call serviceRegistry.cleanup() — that is VoiceInkEngine's responsibility.
     func cleanupResources() async {
         logger.notice("WhisperModelManager.cleanupResources: releasing whisper context")
-        await whisperContext?.releaseResources()
+        let contextToRelease = whisperContext
         whisperContext = nil
+        loadedWhisperModel = nil
         isModelLoaded = false
+        await contextToRelease?.releaseResources()
         logger.notice("WhisperModelManager.cleanupResources: completed")
     }
 

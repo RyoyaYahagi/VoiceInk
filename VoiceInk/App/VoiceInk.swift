@@ -171,11 +171,10 @@ struct VoiceInkApp: App {
         let activeWindowService = ActiveWindowService.shared
         _activeWindowService = StateObject(wrappedValue: activeWindowService)
 
+        // Share the engine's registry so prewarm does not instantiate duplicate local model caches.
         let prewarmService = ModelPrewarmService(
             transcriptionModelManager: transcriptionModelManager,
-            whisperModelManager: whisperModelManager,
-            modelContext: resolvedContainer.mainContext,
-            fluidAudioService: engine.serviceRegistry.fluidAudioTranscriptionService
+            serviceRegistry: engine.serviceRegistry
         )
         _prewarmService = StateObject(wrappedValue: prewarmService)
 
@@ -419,18 +418,14 @@ struct VoiceInkApp: App {
         }
 
         MenuBarExtra(isInserted: $showMenuBarIcon) {
-            MenuBarView()
-                .environmentObject(engine)
-                .environmentObject(whisperModelManager)
-                .environmentObject(fluidAudioModelManager)
-                .environmentObject(transcriptionModelManager)
-                .environmentObject(recorderUIManager)
-                .environmentObject(recordingShortcutManager)
-                .environmentObject(menuBarManager)
-                .environmentObject(mainWindowNavigation)
-                .environmentObject(updaterViewModel)
-                .environmentObject(aiService)
-                .environmentObject(enhancementService)
+            MenuBarView(
+                engine: engine,
+                recorderUIManager: recorderUIManager,
+                transcriptionModelManager: transcriptionModelManager,
+                mainWindowNavigation: mainWindowNavigation,
+                enhancementService: enhancementService
+            )
+            .environmentObject(menuBarManager)
         } label: {
             let image: NSImage = {
                 let ratio = $0.size.height / $0.size.width
