@@ -6,10 +6,6 @@ import Glibc
 import Foundation
 
 // AutoLearnReviewProposalStore を単体コンパイルするための最小スタブ。
-enum AppPaths {
-    static let appSupportFolderName = "VoiceInk"
-}
-
 enum AutoLearnSettings {
     struct ReviewerSelection: Equatable, Sendable {
         let configurationID: String

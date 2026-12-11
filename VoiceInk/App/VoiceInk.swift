@@ -99,8 +99,7 @@ struct VoiceInkApp: App {
 
         container = resolvedContainer
         DictionaryService.cleanUpDictionaryContent(context: resolvedContainer.mainContext, source: "launch")
-        DictionarySyncMaintenance.shared.start(container: resolvedContainer)
-        DictionaryAutomaticBackup.shared.start(context: resolvedContainer.mainContext)
+        Self.startForkDictionaryMaintenance(container: resolvedContainer)
 
         // Initialize services with proper sharing of instances
         let aiService = AIService()
@@ -122,8 +121,7 @@ struct VoiceInkApp: App {
         }
 
         // 1. Create modelsDirectory URL
-        let appSupportDirectory = AppPaths.appSupportDirectory
-        let modelsDirectory = appSupportDirectory.appendingPathComponent("WhisperModels")
+        let modelsDirectory = AppDirectories.downloads.appendingPathComponent("WhisperModels")
 
         // 2. Create model managers
         let whisperModelManager = WhisperModelManager(modelsDirectory: modelsDirectory)
@@ -228,38 +226,8 @@ struct VoiceInkApp: App {
         return lines.joined(separator: "\n")
     }
 
-    private static func migrateUserDefaultsIfNeeded() {
-        let defaults = UserDefaults.standard
-        let migrationKey = "VoiceInkDidMigrateLegacyBundleDefaults"
-        let legacyDomain = "com.prakashjoshipax.VoiceInk"
-        guard let currentDomain = Bundle.main.bundleIdentifier else { return }
-        let currentValues = defaults.persistentDomain(forName: currentDomain) ?? [:]
-        guard currentValues[migrationKey] == nil else { return }
-
-        let legacyDefaults = UserDefaults(suiteName: legacyDomain)
-        var legacyValues = legacyDefaults?.persistentDomain(forName: legacyDomain) ?? [:]
-
-        // Read only the legacy app's preference file if the defaults domain is unavailable or empty.
-        if legacyValues.isEmpty {
-            let legacyPlistURL = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Preferences/\(legacyDomain).plist")
-            if let data = try? Data(contentsOf: legacyPlistURL),
-                let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
-                let values = plist as? [String: Any]
-            {
-                legacyValues = values
-            }
-        }
-
-        for (key, value) in legacyValues where currentValues[key] == nil {
-            defaults.set(value, forKey: key)
-        }
-        defaults.set(true, forKey: migrationKey)
-    }
-
     private static func createPersistentContainer(schema: Schema, logger: Logger) throws -> ModelContainer {
-        let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(AppPaths.appSupportFolderName, isDirectory: true)
+        let appSupportURL = AppDirectories.data
 
         try? FileManager.default.createDirectory(at: appSupportURL, withIntermediateDirectories: true)
 

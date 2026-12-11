@@ -1,10 +1,10 @@
 import Foundation
 
+// 既存参照との互換を維持しつつ、保存先定義を AppDirectories へ一本化する。
 enum AppPaths {
-    static let appSupportFolderName = "com.ryoyayahagi.VoiceInk"
+    static let appSupportFolderName = AppDirectories.folderName
 
     static var appSupportDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(appSupportFolderName, isDirectory: true)
+        AppDirectories.data
     }
 }

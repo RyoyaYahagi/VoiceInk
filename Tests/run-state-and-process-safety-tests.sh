@@ -9,6 +9,7 @@ swiftc -module-cache-path "$TEMP/module-cache" -parse-as-library -O \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/AutoLearnTypes.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/AutoLearnDataRepair.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/AutoLearnReviewEligibility.swift" \
+    "$ROOT/VoiceInk/Infrastructure/Persistence/AppDirectories.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/AutoLearnReviewProposalStore.swift" \
     "$ROOT/VoiceInk/Features/Dictionary/Workflows/WordReplacementVariants.swift" \
     "$ROOT/VoiceInk/Infrastructure/SystemIntegration/Processes/ShellCommandEnvironment.swift" \

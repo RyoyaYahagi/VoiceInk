@@ -141,9 +141,7 @@ struct DashboardContent: View {
 
             greetingHeader
 
-            ProviderUsageView()
-
-            EstimatedCostView()
+            ForkDashboardUsageSummary()
 
             nameEditorDismissArea {
                 heroSection

@@ -13,14 +13,10 @@ struct CustomProviderManagementView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            LocalHaasSetupCard()
+            ForkCustomProviderHeader()
             customTranscriptionSection
             customEnhancementSection
         }
-    }
-
-    private var editableTranscriptionModels: [CustomCloudModel] {
-        customModelManager.customModels.filter { $0.id != LocalHaasSettings.modelID }
     }
 
     private var customTranscriptionSection: some View {
@@ -32,13 +28,13 @@ struct CustomProviderManagementView: View {
                 onAdd: onAddTranscriptionModel
             )
 
-            if editableTranscriptionModels.isEmpty {
+            if forkEditableTranscriptionModels.isEmpty {
                 CustomProviderEmptyState(
                     systemImage: "waveform",
                     title: "No Custom Transcription Models"
                 )
             } else {
-                ForEach(editableTranscriptionModels) { model in
+                ForEach(forkEditableTranscriptionModels) { model in
                     CustomModelCardView(
                         model: model,
                         deleteAction: {

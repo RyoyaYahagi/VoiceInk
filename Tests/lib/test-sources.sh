@@ -12,6 +12,7 @@ AUTO_LEARN_CORE_SOURCES=(
 )
 
 AUTO_LEARN_STORAGE_SOURCES=(
+    "$ROOT/VoiceInk/Infrastructure/Persistence/AppDirectories.swift"
     "$ROOT/VoiceInk/App/Configuration/AppPaths.swift"
     "${AUTO_LEARN_CORE_SOURCES[@]}"
     "$ROOT/VoiceInk/Features/Dictionary/AutoLearn/AutoLearnDataRepair.swift"

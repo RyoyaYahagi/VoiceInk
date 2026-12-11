@@ -12,5 +12,6 @@ swiftc -parse-as-library -O \
 "$TEMP/storage-tests"
 swiftc -parse-as-library -O \
     "$ROOT/VoiceInk/Features/Recording/Workflows/TranscriptionServiceRegistry.swift" \
+    "$ROOT/VoiceInk/Features/Recording/Workflows/TranscriptionServiceRegistry+Fork.swift" \
     "$ROOT/Tests/RecordingRecoveryTests.swift" -o "$TEMP/recovery-tests"
 "$TEMP/recovery-tests"

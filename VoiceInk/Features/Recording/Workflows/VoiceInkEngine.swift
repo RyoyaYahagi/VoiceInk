@@ -102,8 +102,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
     @Published var partialTranscript: String = ""
     var currentSession: TranscriptionSession?
     private var currentSessionTranscriptionConfiguration: TranscriptionRuntimeConfiguration?
-    private(set) var activeRecordingStartID: UUID?
-    private var recordingSpeechGate: RecordingSpeechGate?
+    var activeRecordingStartID: UUID?
+    var recordingSpeechGate: RecordingSpeechGate?
     private var activePipelineTranscriptionID: UUID?
     private var canceledPipelineTranscriptionIDs = Set<UUID>()
     private var activeRecordingUseCase: RecordingUseCase = .newSession
@@ -149,8 +149,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
             self.assistantChat = nil
         }
 
-        let appSupportDirectory = AppPaths.appSupportDirectory
-        self.recordingsDirectory = appSupportDirectory.appendingPathComponent("Recordings")
+        self.recordingsDirectory = AppDirectories.recordings
 
         self.serviceRegistry = TranscriptionServiceRegistry(
             modelProvider: whisperModelManager,
@@ -208,30 +207,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
             let stoppingGate = recordingSpeechGate
             let stoppingFile = recordedFile
             await recorder.stopRecording()
-            guard recordingSpeechGate === stoppingGate, recordedFile == stoppingFile,
-                recordingState == .transcribing, !shouldCancelRecording else { return }
-
-            // Drain local VAD only, never wait for a remote final transcript without speech.
-            if !shouldCancelRecording, let recordedFile, let gate = recordingSpeechGate {
-                do {
-                    let hasSpeech = try await gate.finish()
-                    guard recordingSpeechGate === gate, self.recordedFile == recordedFile,
-                        recordingState == .transcribing, !shouldCancelRecording else { return }
-                    if !hasSpeech {
-                        await finishSilentRecording(at: recordedFile)
-                        return
-                    }
-                } catch {
-                    guard recordingSpeechGate === gate, self.recordedFile == recordedFile,
-                        recordingState == .transcribing, !shouldCancelRecording else { return }
-                    logger.error("Local speech detection failed: \(error, privacy: .public)")
-                    NotificationManager.shared.showNotification(
-                        title: "音声の検出に失敗しました。もう一度録音してください。",
-                        type: .error, duration: 7.0
-                    )
-                    await finishSilentRecording(at: recordedFile)
-                    return
-                }
+            guard await drainRecordingSpeechGateIfNeeded(stoppingGate: stoppingGate, stoppingFile: stoppingFile) else {
+                return
             }
 
             guard recordedFile == audioURL else {
@@ -316,15 +293,11 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
                         do {
                             let realtimeAudioGate = RealtimeAudioChunkGate()
-                            self.recordingState = .starting
-                            let speechGate = try await RecordingSpeechGate.create(output: realtimeAudioGate.receive)
-                            guard self.activeRecordingStartID == startID, !self.shouldCancelRecording else {
-                                activeModeTask.cancel()
-                                speechGate.cancel()
-                                return
-                            }
-                            self.recordingSpeechGate = speechGate
-                            self.recorder.onAudioChunk = speechGate.receive
+                            guard try await self.attachRecordingSpeechGate(
+                                output: realtimeAudioGate.receive,
+                                startID: startID,
+                                onCancel: { activeModeTask.cancel() }
+                            ) else { return }
 
                             try await self.recorder.startRecording(toOutputFile: permanentURL)
 
@@ -632,7 +605,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         )
     }
 
-    private func clearActiveRecordingContext() {
+    func clearActiveRecordingContext() {
         activeRecordingContextStore?.vocabularyPreparation.finish()
         activeRecordingContextTasks.forEach { $0.cancel() }
         activeRecordingContextTasks.removeAll()
@@ -853,21 +826,6 @@ class VoiceInkEngine: NSObject, ObservableObject {
         await cleanupResources()
     }
 
-    /// 無音の録音を、文字起こしへ渡さずに破棄する。
-    private func finishSilentRecording(at url: URL) async {
-        cancelCurrentSession()
-        recorder.onAudioChunk = nil
-        try? FileManager.default.removeItem(at: url)
-        recordedFile = nil
-        partialTranscript = ""
-        activeRecordingStartID = nil
-        shouldCancelRecording = false
-        clearActiveRecordingContext()
-        recordingState = .idle
-        await cleanupResources()
-        await recorderUIManager?.dismissRecorderPanel()
-    }
-
     private func saveCanceledRecording() async {
         guard let recordedFile else { return }
 
@@ -997,9 +955,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
         currentSessionTranscriptionConfiguration = nil
     }
 
-    private func cancelCurrentSession() {
-        recordingSpeechGate?.cancel()
-        recordingSpeechGate = nil
+    func cancelCurrentSession() {
+        cancelRecordingSpeechGate()
         currentSession?.cancel()
         currentSession = nil
         currentSessionTranscriptionConfiguration = nil
@@ -1020,8 +977,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
     func cleanupResources() async {
         recorder.onAudioChunk = nil
-        recordingSpeechGate?.cancel()
-        recordingSpeechGate = nil
+        cancelRecordingSpeechGate()
         logger.notice("cleanupResources: releasing model resources")
         activeRecordingStartID = nil
         activeRecordingUseCase = .newSession

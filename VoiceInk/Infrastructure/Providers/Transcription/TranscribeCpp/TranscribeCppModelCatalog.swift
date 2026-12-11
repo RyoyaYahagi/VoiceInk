@@ -60,8 +60,7 @@ struct TranscribeCppModelArtifact: Sendable {
     }
 
     private static var applicationSupportDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(AppPaths.appSupportFolderName, isDirectory: true)
+        AppDirectories.downloads
     }
 }
 
