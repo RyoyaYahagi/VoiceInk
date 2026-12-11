@@ -262,6 +262,7 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
 private final class LocalHaasActiveSessionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var session: LocalHaasWorkerSession?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     func set(_ session: LocalHaasWorkerSession?) {
         lock.lock()
@@ -318,7 +319,6 @@ actor LocalHaasWorker {
     private var idleShutdownTask: Task<Void, Never>?
     private var idleShutdownToken: UUID?
     private var shutdownAfterOperation = false
-    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     init(
         executable: URL,
