@@ -618,7 +618,11 @@ actor AutoLearnService {
         while true {
             guard !Task.isCancelled, reviewGeneration == generation,
                 isEnabled, replacementStore != nil, manuallyRequested || reviewsAutomatically else {
-                try? await releaseAllClaimsToQueue()
+                do {
+                    try await releaseAllClaimsToQueue()
+                } catch {
+                    log(error, message: "Failed to release claimed Auto Learn corrections before stopping review")
+                }
                 finishReviewTask(generation: generation)
                 return
             }
@@ -672,7 +676,11 @@ actor AutoLearnService {
                     return
                 }
             } catch {
-                try? await releaseAllClaimsToQueue()
+                do {
+                    try await releaseAllClaimsToQueue()
+                } catch let releaseError {
+                    log(releaseError, message: "Failed to release claimed Auto Learn corrections after review error reviewID=\(reviewID)")
+                }
                 if !Task.isCancelled, !(error is CancellationError), reviewGeneration == generation {
                     AutoLearnSettings.recordFailure(error, defaults: defaults)
                 }

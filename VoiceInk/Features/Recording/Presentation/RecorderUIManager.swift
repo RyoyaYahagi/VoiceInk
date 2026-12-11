@@ -157,8 +157,6 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
 
     private func hideRecorderPanel() {
         recorderScreenSelection.reset()
-        // `dismissRecorderPanel()` calls this directly and then clears the flag, which calls it
-        // again, so this deliberately stays at debug level.
         logger.debug("Hiding recorder panel style=\(self.recorderPanelStyle.rawValue, privacy: .public)")
         switch recorderPanelStyle {
         case .notch:
@@ -249,6 +247,11 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
                 await dismissRecorderPanel()
             }
         } else {
+            // パネル非表示時に処理中パイプラインを上書き開始しないよう .idle のみ許可する。
+            guard engine.recordingState.allowsStartingRecordingWhenPanelHidden else {
+                ShortcutDiagnostics.notice("recorder-toggle result=ignored reason=engine-not-idle state=\(engine.recordingState)")
+                return
+            }
             SoundManager.shared.playStartSound()
             isRecorderPanelVisible = true
             await engine.toggleRecord(modeId: modeId)
@@ -301,8 +304,12 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
     func dismissRecorderPanel() async {
         guard let engine = engine else { return }
 
-        hideRecorderPanel()
-        isRecorderPanelVisible = false
+        // isRecorderPanelVisible の didSet が hideRecorderPanel() を呼ぶため二重閉鎖を防ぐ。
+        if isRecorderPanelVisible {
+            isRecorderPanelVisible = false
+        } else {
+            hideRecorderPanel()
+        }
         engine.assistantSession.reset()
     }
 
@@ -310,8 +317,11 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
         guard let engine = engine else { return }
         logger.notice("Resetting recording state on launch")
         await engine.resetRecordingSession()
-        hideRecorderPanel()
-        isRecorderPanelVisible = false
+        if isRecorderPanelVisible {
+            isRecorderPanelVisible = false
+        } else {
+            hideRecorderPanel()
+        }
         engine.assistantSession.reset()
     }
 
