@@ -74,5 +74,7 @@ struct RecordingSpeechGateTests {
         precondition(!canceledHasSpeech)
         precondition(output.bytes == 0)
         print("PASS canceled gate sends nothing")
+        // Drain background VAD preload before `@main` exits and triggers ggml C++ static destructors.
+        await RecordingSpeechGate.shutdown()
     }
 }

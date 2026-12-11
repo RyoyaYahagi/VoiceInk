@@ -31,9 +31,10 @@ final class RecordingSpeechGate: @unchecked Sendable {
     private actor ContextPool {
         private var ready: ManagedVADContext?
         private var loadingTask: Task<ManagedVADContext, Error>?
+        private var isShutDown = false
 
         func preload() {
-            guard ready == nil, loadingTask == nil else { return }
+            guard !isShutDown, ready == nil, loadingTask == nil else { return }
             startBackgroundPreload()
         }
 
@@ -55,7 +56,7 @@ final class RecordingSpeechGate: @unchecked Sendable {
             }
 
             let managed = try await task.value
-            if ready == nil, loadingTask == nil {
+            if !isShutDown, ready == nil, loadingTask == nil {
                 startBackgroundPreload()
             }
             guard let pointer = managed.takePointer() else {
@@ -64,7 +65,26 @@ final class RecordingSpeechGate: @unchecked Sendable {
             return pointer
         }
 
+        func shutdown() async {
+            // Wait for any in-flight whisper C init and free pooled contexts before process exit
+            // runs ggml C++ static destructors (concurrent init/free during exit triggers SIGABRT).
+            isShutDown = true
+            let inFlight = loadingTask
+            loadingTask = nil
+            if let pointer = ready?.takePointer() {
+                whisper_vad_free(pointer)
+            }
+            ready = nil
+            if let inFlight {
+                let loaded = try? await inFlight.value
+                if let pointer = loaded?.takePointer() {
+                    whisper_vad_free(pointer)
+                }
+            }
+        }
+
         private func startBackgroundPreload() {
+            guard !isShutDown else { return }
             let task = makeLoadTask(priority: .utility)
             loadingTask = task
             Task { [weak self] in
@@ -74,8 +94,8 @@ final class RecordingSpeechGate: @unchecked Sendable {
         }
 
         private func storePreloaded(_ managed: ManagedVADContext?, for task: Task<ManagedVADContext, Error>) {
-            // Ignore completions for tasks already claimed by `acquire()` to prevent double ownership.
-            guard loadingTask == task else { return }
+            // Ignore completions for tasks already claimed by `acquire()` or drained by `shutdown()`.
+            guard !isShutDown, loadingTask == task else { return }
             loadingTask = nil
             if let managed, ready == nil {
                 ready = managed
@@ -104,7 +124,7 @@ final class RecordingSpeechGate: @unchecked Sendable {
     private static let contextPool = ContextPool()
 
     private let queue = DispatchQueue(label: "com.voiceink.speechGate", qos: .userInitiated)
-    private let context: OpaquePointer
+    private var context: OpaquePointer?
     private let output: (Data) -> Void
     private var pending = Data()
     private var pendingOffset = 0
@@ -122,6 +142,10 @@ final class RecordingSpeechGate: @unchecked Sendable {
         }
     }
 
+    static func shutdown() async {
+        await contextPool.shutdown()
+    }
+
     static func create(output: @escaping (Data) -> Void) async throws -> RecordingSpeechGate {
         let context = try await contextPool.acquire()
         return RecordingSpeechGate(context: context, output: output)
@@ -132,7 +156,13 @@ final class RecordingSpeechGate: @unchecked Sendable {
         self.output = output
     }
 
-    deinit { whisper_vad_free(context) }
+    deinit { releaseContext() }
+
+    private func releaseContext() {
+        guard let context else { return }
+        self.context = nil
+        whisper_vad_free(context)
+    }
 
     func receive(_ data: Data) {
         queue.async { [self] in
@@ -168,6 +198,8 @@ final class RecordingSpeechGate: @unchecked Sendable {
                 pending.removeAll()
                 pendingOffset = 0
                 preRoll.removeAll()
+                // Free the C VAD context on `queue` before resuming so `deinit` cannot race with process teardown.
+                releaseContext()
                 if failed {
                     continuation.resume(throwing: DetectionError.inferenceFailed)
                 } else {
@@ -183,6 +215,7 @@ final class RecordingSpeechGate: @unchecked Sendable {
             pending.removeAll()
             pendingOffset = 0
             preRoll.removeAll()
+            releaseContext()
         }
     }
 
@@ -199,7 +232,7 @@ final class RecordingSpeechGate: @unchecked Sendable {
     }
 
     private func process(_ frame: Data) {
-        guard !failed else { return }
+        guard !failed, let context else { return }
         let sampleCount = frame.count / 2
         if sampleBuffer.count != sampleCount {
             sampleBuffer = [Float](repeating: 0, count: sampleCount)
