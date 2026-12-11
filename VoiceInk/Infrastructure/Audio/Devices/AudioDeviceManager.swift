@@ -26,11 +26,27 @@ class AudioDeviceManager: ObservableObject {
     @Published private(set) var inputChannelsByDevice: [AudioDeviceID: [AudioInputChannel]] = [:]
     @Published private(set) var inputChannelsByDeviceUID: [String: [UInt32]] = UserDefaults.standard.audioInputChannelsByDeviceUID
 
+    private struct CachedDeviceAttributes {
+        var uid: String?
+        var name: String?
+        var modelUID: String?
+        var hasModelUID = false
+        var isInternalMicrophone: Bool?
+    }
+
     @Published var recordingDeviceSession = RecordingDeviceSession()
     var clamshellStateMonitor: ClamshellStateMonitor?
+    private var deviceListListener: AudioObjectPropertyListenerBlock?
     private var defaultInputDeviceListener: AudioObjectPropertyListenerBlock?
-    private let channelDiscoveryQueue = DispatchQueue(
-        label: "com.prakashjoshipax.voiceink.audioChannelDiscovery", qos: .userInitiated)
+    private var dataSourceListeners: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
+    private let deviceDiscoveryQueue = DispatchQueue(
+        label: "com.prakashjoshipax.voiceink.audioDeviceDiscovery", qos: .userInitiated)
+    private let cacheLock = NSLock()
+    private var deviceAttributesCache: [AudioDeviceID: CachedDeviceAttributes] = [:]
+    private var idleNotificationDebounceWorkItem: DispatchWorkItem?
+    private var pendingDeviceListChange = false
+    private var pendingDefaultInputChange = false
+    private let idleNotificationDebounceInterval: TimeInterval = 0.2
 
     var isRecordingActive: Bool { recordingDeviceSession.isActive }
     var activeRecordingDeviceID: AudioDeviceID? { recordingDeviceSession.activeDeviceID }
@@ -132,57 +148,79 @@ class AudioDeviceManager: ObservableObject {
     }
 
     func loadAvailableDevices(completion: (() -> Void)? = nil) {
-        var propertySize: UInt32 = 0
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        // Keep all Core Audio HAL enumeration off the main thread to avoid UI stalls during device churn.
+        deviceDiscoveryQueue.async { [weak self] in
+            guard let self else { return }
 
-        var result = AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            0,
-            nil,
-            &propertySize
-        )
+            var propertySize: UInt32 = 0
+            var address = self.createPropertyAddress(selector: kAudioHardwarePropertyDevices)
 
-        let deviceCount = Int(propertySize) / MemoryLayout<AudioDeviceID>.size
-
-        var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
-
-        result = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            0,
-            nil,
-            &propertySize,
-            &deviceIDs
-        )
-
-        if result != noErr {
-            logger.error("Error getting audio devices: \(result, privacy: .public)")
-            return
-        }
-
-        let devices = deviceIDs.compactMap { deviceID -> (id: AudioDeviceID, uid: String, name: String)? in
-            guard let name = getDeviceName(deviceID: deviceID),
-                let uid = getDeviceUID(deviceID: deviceID),
-                isValidInputDevice(deviceID: deviceID)
-            else {
-                return nil
+            var result = AudioObjectGetPropertyDataSize(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                0,
+                nil,
+                &propertySize
+            )
+            if result != noErr {
+                self.logger.error("Error getting audio device list size: \(result, privacy: .public)")
+                return
             }
-            return (id: deviceID, uid: uid, name: name)
-        }
-        channelDiscoveryQueue.async { [weak self] in
-            let inputChannels = Dictionary(uniqueKeysWithValues: devices.map {
-                ($0.id, AudioDeviceConfiguration.inputChannels(deviceID: $0.id))
-            })
+
+            let deviceCount = Int(propertySize) / MemoryLayout<AudioDeviceID>.size
+            var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
+
+            if deviceCount > 0 {
+                result = AudioObjectGetPropertyData(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &address,
+                    0,
+                    nil,
+                    &propertySize,
+                    &deviceIDs
+                )
+                if result != noErr {
+                    self.logger.error("Error getting audio devices: \(result, privacy: .public)")
+                    return
+                }
+            }
+
+            var devices: [(id: AudioDeviceID, uid: String, name: String)] = []
+            var inputChannels: [AudioDeviceID: [AudioInputChannel]] = [:]
+            var discoveredAttributes: [AudioDeviceID: CachedDeviceAttributes] = [:]
+            var dataSourceCapableDeviceIDs: [AudioDeviceID] = []
+
+            for deviceID in deviceIDs {
+                guard let name = self.queryDeviceName(deviceID: deviceID),
+                    let uid = self.queryDeviceUID(deviceID: deviceID),
+                    self.isValidInputDevice(deviceID: deviceID)
+                else {
+                    continue
+                }
+
+                let modelUID = self.queryDeviceModelUID(deviceID: deviceID)
+                let isInternal = self.queryIsInternalMicrophone(deviceID: deviceID, knownUID: uid)
+                devices.append((id: deviceID, uid: uid, name: name))
+                inputChannels[deviceID] = AudioDeviceConfiguration.inputChannels(deviceID: deviceID)
+                discoveredAttributes[deviceID] = CachedDeviceAttributes(
+                    uid: uid,
+                    name: name,
+                    modelUID: modelUID,
+                    hasModelUID: true,
+                    isInternalMicrophone: isInternal
+                )
+                if self.hasInputDataSourceProperty(deviceID: deviceID) {
+                    dataSourceCapableDeviceIDs.append(deviceID)
+                }
+            }
+
+            self.replaceDeviceAttributesCache(with: discoveredAttributes)
 
             DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.availableDevices = devices.map { ($0.id, $0.uid, $0.name) }
+                guard let self else { return }
+                self.availableDevices = devices
                 self.inputChannelsByDevice = inputChannels
+                self.syncDataSourceListeners(for: dataSourceCapableDeviceIDs)
                 if let currentID = self.selectedDeviceID, !devices.contains(where: { $0.id == currentID }) {
                     if !self.isRecordingActive {
                         if self.inputMode == .prioritized {
@@ -198,10 +236,15 @@ class AudioDeviceManager: ObservableObject {
     }
 
     func getDeviceName(deviceID: AudioDeviceID) -> String? {
-        let name = getCFStringDeviceProperty(
-            deviceID: deviceID,
-            selector: kAudioDevicePropertyDeviceNameCFString)
-        return name as String?
+        guard deviceID != 0 else { return nil }
+        if let cached = cachedAttributes(for: deviceID)?.name {
+            return cached
+        }
+        let name = queryDeviceName(deviceID: deviceID)
+        if let name {
+            updateCachedAttributes(for: deviceID) { $0.name = name }
+        }
+        return name
     }
 
     func selectedInputChannels(for deviceID: AudioDeviceID) -> [UInt32]? {
@@ -403,33 +446,35 @@ class AudioDeviceManager: ObservableObject {
     }
 
     private func setupDeviceChangeNotifications() {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
+        var address = createPropertyAddress(selector: kAudioHardwarePropertyDevices)
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleDeviceListNotification()
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &address, .main, listener
         )
-
-        let systemObjectID = AudioObjectID(kAudioObjectSystemObject)
-
-        let status = AudioObjectAddPropertyListener(
-            systemObjectID,
-            &address,
-            { (_, _, _, userData) -> OSStatus in
-                let manager = Unmanaged<AudioDeviceManager>.fromOpaque(userData!).takeUnretainedValue()
-                DispatchQueue.main.async {
-                    manager.handleDeviceListChange()
-                }
-                return noErr
-            },
-            UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        )
-
-        if status != noErr {
+        if status == noErr {
+            deviceListListener = listener
+        } else {
             logger.error("Failed to add device change listener: \(status, privacy: .public)")
         }
     }
 
-    private func handleDeviceListChange() {
+    private func handleDeviceListNotification() {
+        invalidateDeviceAttributesCache()
+
+        // Never delay disconnect detection while a recording is in progress.
+        if isRecordingActive {
+            cancelPendingIdleNotifications()
+            performDeviceListChange()
+            return
+        }
+
+        pendingDeviceListChange = true
+        scheduleIdleNotificationDebounce()
+    }
+
+    private func performDeviceListChange() {
         loadAvailableDevices { [weak self] in
             guard let self = self else { return }
 
@@ -457,17 +502,9 @@ class AudioDeviceManager: ObservableObject {
     }
 
     private func setupDefaultInputDeviceNotifications() {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+        var address = createPropertyAddress(selector: kAudioHardwarePropertyDefaultInputDevice)
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self, self.inputMode == .systemDefault else { return }
-            self.loadAvailableDevices { [weak self] in
-                guard let self, self.inputMode == .systemDefault else { return }
-                self.notifyDeviceChange()
-            }
+            self?.handleDefaultInputDeviceNotification()
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject), &address, .main, listener
@@ -479,18 +516,186 @@ class AudioDeviceManager: ObservableObject {
         }
     }
 
-    private func getDeviceUID(deviceID: AudioDeviceID) -> String? {
+    private func handleDefaultInputDeviceNotification() {
+        guard inputMode == .systemDefault else { return }
+
+        if isRecordingActive {
+            cancelPendingIdleNotifications()
+            performDefaultInputDeviceChange()
+            return
+        }
+
+        pendingDefaultInputChange = true
+        scheduleIdleNotificationDebounce()
+    }
+
+    private func performDefaultInputDeviceChange() {
+        loadAvailableDevices { [weak self] in
+            guard let self, self.inputMode == .systemDefault else { return }
+            self.notifyDeviceChange()
+        }
+    }
+
+    // Coalesce bursty Core Audio notifications (e.g. Bluetooth or dock transitions) while idle.
+    private func scheduleIdleNotificationDebounce() {
+        idleNotificationDebounceWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.idleNotificationDebounceWorkItem = nil
+            let shouldReloadList = self.pendingDeviceListChange
+            let shouldReloadDefault = self.pendingDefaultInputChange
+            self.pendingDeviceListChange = false
+            self.pendingDefaultInputChange = false
+
+            if shouldReloadList {
+                self.performDeviceListChange()
+            } else if shouldReloadDefault, self.inputMode == .systemDefault {
+                self.performDefaultInputDeviceChange()
+            }
+        }
+        idleNotificationDebounceWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + idleNotificationDebounceInterval, execute: workItem)
+    }
+
+    private func cancelPendingIdleNotifications() {
+        idleNotificationDebounceWorkItem?.cancel()
+        idleNotificationDebounceWorkItem = nil
+        pendingDeviceListChange = false
+        pendingDefaultInputChange = false
+    }
+
+    // Jack plug/unplug flips the built-in data source without necessarily changing the device list.
+    private func syncDataSourceListeners(for deviceIDs: [AudioDeviceID]) {
+        let activeIDs = Set(deviceIDs)
+
+        for (deviceID, listener) in dataSourceListeners where !activeIDs.contains(deviceID) {
+            removeDataSourceListener(for: deviceID, listener: listener)
+            dataSourceListeners.removeValue(forKey: deviceID)
+        }
+
+        for deviceID in deviceIDs where dataSourceListeners[deviceID] == nil {
+            var address = createPropertyAddress(
+                selector: kAudioDevicePropertyDataSource,
+                scope: kAudioDevicePropertyScopeInput
+            )
+            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.handleDataSourceChange(for: deviceID)
+            }
+            let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, .main, listener)
+            if status == noErr {
+                dataSourceListeners[deviceID] = listener
+            }
+        }
+    }
+
+    private func removeDataSourceListener(
+        for deviceID: AudioDeviceID,
+        listener: @escaping AudioObjectPropertyListenerBlock
+    ) {
+        var address = createPropertyAddress(
+            selector: kAudioDevicePropertyDataSource,
+            scope: kAudioDevicePropertyScopeInput
+        )
+        AudioObjectRemovePropertyListenerBlock(deviceID, &address, .main, listener)
+    }
+
+    private func handleDataSourceChange(for deviceID: AudioDeviceID) {
+        invalidateDeviceAttributes(for: deviceID)
+
+        deviceDiscoveryQueue.async { [weak self] in
+            guard let self else { return }
+            let isInternal = self.queryIsInternalMicrophone(deviceID: deviceID)
+            self.updateCachedAttributes(for: deviceID) { $0.isInternalMicrophone = isInternal }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.isRecordingActive,
+                    self.isClamshellClosed,
+                    self.activeRecordingDeviceID == deviceID,
+                    isInternal
+                {
+                    self.requestRecordingDeviceChange(reason: .closedLid)
+                    return
+                }
+                self.objectWillChange.send()
+                self.notifyDeviceChange()
+            }
+        }
+    }
+
+    private func hasInputDataSourceProperty(deviceID: AudioDeviceID) -> Bool {
+        var address = createPropertyAddress(
+            selector: kAudioDevicePropertyDataSource,
+            scope: kAudioDevicePropertyScopeInput
+        )
+        return AudioObjectHasProperty(deviceID, &address)
+    }
+
+    private func cachedAttributes(for deviceID: AudioDeviceID) -> CachedDeviceAttributes? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return deviceAttributesCache[deviceID]
+    }
+
+    private func updateCachedAttributes(
+        for deviceID: AudioDeviceID,
+        mutate: (inout CachedDeviceAttributes) -> Void
+    ) {
+        cacheLock.lock()
+        mutate(&deviceAttributesCache[deviceID, default: CachedDeviceAttributes()])
+        cacheLock.unlock()
+    }
+
+    private func replaceDeviceAttributesCache(with attributes: [AudioDeviceID: CachedDeviceAttributes]) {
+        cacheLock.lock()
+        deviceAttributesCache = attributes
+        cacheLock.unlock()
+    }
+
+    private func invalidateDeviceAttributesCache() {
+        cacheLock.lock()
+        deviceAttributesCache.removeAll()
+        cacheLock.unlock()
+    }
+
+    private func invalidateDeviceAttributes(for deviceID: AudioDeviceID) {
+        cacheLock.lock()
+        deviceAttributesCache.removeValue(forKey: deviceID)
+        cacheLock.unlock()
+    }
+
+    private func queryDeviceName(deviceID: AudioDeviceID) -> String? {
+        let name = getCFStringDeviceProperty(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyDeviceNameCFString)
+        return name as String?
+    }
+
+    private func queryDeviceUID(deviceID: AudioDeviceID) -> String? {
         let uid = getCFStringDeviceProperty(
             deviceID: deviceID,
             selector: kAudioDevicePropertyDeviceUID)
         return uid as String?
     }
 
-    func getDeviceModelUID(deviceID: AudioDeviceID) -> String? {
+    private func queryDeviceModelUID(deviceID: AudioDeviceID) -> String? {
         let uid = getCFStringDeviceProperty(
             deviceID: deviceID,
             selector: kAudioDevicePropertyModelUID)
         return uid as String?
+    }
+
+    func getDeviceModelUID(deviceID: AudioDeviceID) -> String? {
+        guard deviceID != 0 else { return nil }
+        if let cached = cachedAttributes(for: deviceID), cached.hasModelUID {
+            return cached.modelUID
+        }
+        let modelUID = queryDeviceModelUID(deviceID: deviceID)
+        updateCachedAttributes(for: deviceID) {
+            $0.modelUID = modelUID
+            $0.hasModelUID = true
+        }
+        return modelUID
     }
 
     func findAvailableDevice(uid: String, modelUID: String?) -> (id: AudioDeviceID, uid: String, name: String)?
@@ -541,31 +746,22 @@ class AudioDeviceManager: ObservableObject {
     }
 
     deinit {
+        idleNotificationDebounceWorkItem?.cancel()
         if let defaultInputDeviceListener {
-            var defaultAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
+            var defaultAddress = createPropertyAddress(selector: kAudioHardwarePropertyDefaultInputDevice)
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject), &defaultAddress, .main, defaultInputDeviceListener
             )
         }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        AudioObjectRemovePropertyListener(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            { (_, _, _, userData) -> OSStatus in
-                return noErr
-            },
-            UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        )
-
+        if let deviceListListener {
+            var devicesAddress = createPropertyAddress(selector: kAudioHardwarePropertyDevices)
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &devicesAddress, .main, deviceListListener
+            )
+        }
+        for (deviceID, listener) in dataSourceListeners {
+            removeDataSourceListener(for: deviceID, listener: listener)
+        }
     }
 
     private func createPropertyAddress(
@@ -636,6 +832,16 @@ class AudioDeviceManager: ObservableObject {
     /// The MacBook's internal microphone is physically disconnected when the lid closes.
     /// A headset-jack microphone also uses the built-in codec, so transport alone cannot identify lid-dependent inputs.
     func isInternalMicrophone(_ deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != 0 else { return false }
+        if let cached = cachedAttributes(for: deviceID)?.isInternalMicrophone {
+            return cached
+        }
+        let isInternal = queryIsInternalMicrophone(deviceID: deviceID)
+        updateCachedAttributes(for: deviceID) { $0.isInternalMicrophone = isInternal }
+        return isInternal
+    }
+
+    private func queryIsInternalMicrophone(deviceID: AudioDeviceID, knownUID: String? = nil) -> Bool {
         guard
             getUInt32DeviceProperty(
                 deviceID: deviceID,
@@ -645,7 +851,7 @@ class AudioDeviceManager: ObservableObject {
             return false
         }
 
-        let uid = getDeviceUID(deviceID: deviceID)
+        let uid = knownUID ?? queryDeviceUID(deviceID: deviceID)
         let dataSource = getUInt32DeviceProperty(
             deviceID: deviceID,
             selector: kAudioDevicePropertyDataSource,
