@@ -122,7 +122,10 @@ class StreamingTranscriptionService {
     private let chunkSource = AudioChunkSource()
     private var state: StreamingState = .idle
     private var committedSegments: [String] = []
+    private var streamError: Error?
     private let fluidAudioService: FluidAudioTranscriptionService?
+    private let providerFactory: ((any TranscriptionModel, RecordingVocabulary) -> StreamingTranscriptionProvider)?
+    private let finalCommitTimeoutNanoseconds: UInt64
     private var onPartialTranscript: ((String) -> Void)?
     private let metrics = StreamingMetrics()
     private var stopStartedAt: Date?
@@ -131,10 +134,14 @@ class StreamingTranscriptionService {
 
     init(
         fluidAudioService: FluidAudioTranscriptionService? = nil,
-        onPartialTranscript: ((String) -> Void)? = nil
+        onPartialTranscript: ((String) -> Void)? = nil,
+        providerFactory: ((any TranscriptionModel, RecordingVocabulary) -> StreamingTranscriptionProvider)? = nil,
+        finalCommitTimeoutNanoseconds: UInt64 = 10_000_000_000
     ) {
         self.fluidAudioService = fluidAudioService
         self.onPartialTranscript = onPartialTranscript
+        self.providerFactory = providerFactory
+        self.finalCommitTimeoutNanoseconds = finalCommitTimeoutNanoseconds
     }
 
     deinit {
@@ -157,6 +164,7 @@ class StreamingTranscriptionService {
         let start = Date()
         state = .connecting
         committedSegments = []
+        streamError = nil
         metrics.reset()
         firstPartialLogged = false
         firstCommitLogged = false
@@ -215,6 +223,14 @@ class StreamingTranscriptionService {
             return .requiresBatchFallback
         }
 
+        if streamError != nil {
+            // ストリーミング中に既にエラーを受信しているため、commit と 10 秒待ちを省いてバッチへ切り替える。
+            logger.warning("Streaming already received an error event; using batch fallback")
+            state = .done
+            await cleanupStreaming()
+            return .requiresBatchFallback
+        }
+
         state = .committing
         stopStartedAt = Date()
         let beforeDrain = metrics.snapshot()
@@ -224,6 +240,14 @@ class StreamingTranscriptionService {
 
         // Finish the chunk source so the send loop drains remaining chunks and exits naturally.
         await drainRemainingChunks()
+
+        if streamError != nil {
+            // 残チャンク送信中にエラーイベントが届いた場合も commit 待ちへ進まずバッチへフォールバックする。
+            logger.warning("Streaming received an error event while draining; using batch fallback")
+            state = .done
+            await cleanupStreaming()
+            return .requiresBatchFallback
+        }
 
         // Providers with a documented terminal acknowledgement expose an authoritative
         // full-transcript stream. All other providers retain the existing committed-event behavior.
@@ -261,7 +285,15 @@ class StreamingTranscriptionService {
             }
             finalText = finalization.text
         case .committedEvent(let signalStream):
-            finalText = await waitForFinalCommit(signalStream: signalStream)
+            let commitResult = await waitForFinalCommit(signalStream: signalStream)
+            switch commitResult {
+            case .finalized(let text):
+                finalText = text
+            case .requiresBatchFallback:
+                state = .done
+                await cleanupStreaming()
+                return .requiresBatchFallback
+            }
         }
         if let stopStartedAt {
             logger.notice(
@@ -297,6 +329,7 @@ class StreamingTranscriptionService {
         }
 
         committedSegments = []
+        streamError = nil
         logger.notice("Streaming cancelled")
     }
 
@@ -305,6 +338,9 @@ class StreamingTranscriptionService {
     private func createProvider(
         for model: any TranscriptionModel, vocabulary: RecordingVocabulary
     ) -> StreamingTranscriptionProvider {
+        if let providerFactory {
+            return providerFactory(model, vocabulary)
+        }
         if model.provider == .fluidAudio {
             if FluidAudioModelManager.isNemotronModel(named: model.name) {
                 return FluidAudioNemotronStreamingProvider()
@@ -422,6 +458,10 @@ class StreamingTranscriptionService {
                 case .error(let error):
                     await MainActor.run {
                         self.logger.error("Streaming event error: \(error, privacy: .public)")
+                        self.streamError = error
+                        // 10 秒の最終確定待ちを続けず即座に異常終了させるため、値を流さずに signal を閉じる。
+                        self.commitSignal?.finish()
+                        self.commitSignal = nil
                     }
                 }
             }
@@ -429,7 +469,8 @@ class StreamingTranscriptionService {
     }
 
     /// Waits for the server to acknowledge our explicit commit, with a 10-second timeout.
-    private func waitForFinalCommit(signalStream: AsyncStream<Void>) async -> String {
+    private func waitForFinalCommit(signalStream: AsyncStream<Void>) async -> StreamingStopResult {
+        let timeoutNanoseconds = finalCommitTimeoutNanoseconds
         // Race: wait for commit acknowledgment vs timeout
         let receivedInTime = await withTaskGroup(of: Bool.self) { group in
             group.addTask { @MainActor in
@@ -440,7 +481,7 @@ class StreamingTranscriptionService {
             }
 
             group.addTask {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)  // 10 seconds
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
                 return false
             }
 
@@ -449,18 +490,25 @@ class StreamingTranscriptionService {
             return result
         }
         logger.notice(
-            "Streaming final wait finished received=\(receivedInTime, privacy: .public) segments=\(self.committedSegments.count, privacy: .public)"
+            "Streaming final wait finished received=\(receivedInTime, privacy: .public) segments=\(self.committedSegments.count, privacy: .public) hasError=\(self.streamError != nil, privacy: .public)"
         )
 
         // Clean up the signal
         commitSignal?.finish()
         commitSignal = nil
 
-        if !receivedInTime && committedSegments.isEmpty {
-            logger.warning("No transcript received from streaming")
+        if streamError != nil {
+            logger.warning("Streaming failed during finalization; using batch fallback")
+            return .requiresBatchFallback
         }
 
-        return committedSegments.isEmpty ? "" : committedSegments.joined(separator: " ")
+        if !receivedInTime && committedSegments.isEmpty {
+            // 空結果のまま完了扱いにすると音声が失われるため、バッチ文字起こしへフォールバックする。
+            logger.warning("No transcript received from streaming; using batch fallback")
+            return .requiresBatchFallback
+        }
+
+        return .finalized(text: committedSegments.joined(separator: " "))
     }
 
     /// Waits for a provider's documented end-of-stream acknowledgement and authoritative full transcript.
@@ -502,5 +550,6 @@ class StreamingTranscriptionService {
         provider = nil
         state = .idle
         committedSegments = []
+        streamError = nil
     }
 }

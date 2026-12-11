@@ -32,7 +32,16 @@ final class CartesiaStreamingProvider: StreamingTranscriptionProvider {
 
         forwardingTask?.cancel()
         setFinalizationRequested(false)
-        startEventForwarding()
+        forwardingTask = CloudStreamingProviderSupport.forwardEvents(
+            from: client.transcriptionEvents,
+            to: eventsContinuation
+        ) { [weak self] in
+            guard let self else { return }
+            if self.isFinalizationRequested {
+                self.eventsContinuation?.yield(.committed(text: ""))
+            }
+            self.eventsContinuation?.finish()
+        }
 
         do {
             try await client.connect(
@@ -42,7 +51,7 @@ final class CartesiaStreamingProvider: StreamingTranscriptionProvider {
         } catch {
             forwardingTask?.cancel()
             forwardingTask = nil
-            throw mapError(error)
+            throw CloudStreamingProviderSupport.mapError(error)
         }
     }
 
@@ -50,7 +59,7 @@ final class CartesiaStreamingProvider: StreamingTranscriptionProvider {
         do {
             try await client.sendAudioChunk(data)
         } catch {
-            throw mapError(error)
+            throw CloudStreamingProviderSupport.mapError(error)
         }
     }
 
@@ -59,7 +68,7 @@ final class CartesiaStreamingProvider: StreamingTranscriptionProvider {
         do {
             try await client.commit()
         } catch {
-            throw mapError(error)
+            throw CloudStreamingProviderSupport.mapError(error)
         }
     }
 
@@ -72,30 +81,6 @@ final class CartesiaStreamingProvider: StreamingTranscriptionProvider {
 
     // MARK: - Private
 
-    private func startEventForwarding() {
-        forwardingTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.isFinalizationRequested {
-                    self.eventsContinuation?.yield(.committed(text: ""))
-                }
-                self.eventsContinuation?.finish()
-            }
-            for await event in self.client.transcriptionEvents {
-                switch event {
-                case .sessionStarted:
-                    self.eventsContinuation?.yield(.sessionStarted)
-                case .partial(let text):
-                    self.eventsContinuation?.yield(.partial(text: text))
-                case .committed(let text):
-                    self.eventsContinuation?.yield(.committed(text: text))
-                case .error(let message):
-                    self.eventsContinuation?.yield(.error(StreamingTranscriptionError.serverError(message)))
-                }
-            }
-        }
-    }
-
     private var isFinalizationRequested: Bool {
         finalizationLock.lock()
         defer { finalizationLock.unlock() }
@@ -106,19 +91,5 @@ final class CartesiaStreamingProvider: StreamingTranscriptionProvider {
         finalizationLock.lock()
         didRequestFinalization = value
         finalizationLock.unlock()
-    }
-
-    private func mapError(_ error: Error) -> Error {
-        guard let llmError = error as? LLMKitError else { return error }
-        switch llmError {
-        case .missingAPIKey:
-            return StreamingTranscriptionError.missingAPIKey
-        case .httpError(_, let message):
-            return StreamingTranscriptionError.serverError(message)
-        case .networkError(let detail):
-            return StreamingTranscriptionError.connectionFailed(detail)
-        default:
-            return StreamingTranscriptionError.serverError(llmError.localizedDescription)
-        }
     }
 }
