@@ -400,7 +400,9 @@ final class RecordingShortcutModeHandler {
     private var stateRevision: UInt64 = 0
     private var pendingDoubleTapReleaseTimes: [ShortcutAction: TimeInterval] = [:] {
         didSet {
-            pendingDoubleTaps.withLock { $0 = pendingDoubleTapReleaseTimes }
+            // withLock takes a @Sendable closure; snapshot here to satisfy MainActor isolation.
+            let releaseTimes = pendingDoubleTapReleaseTimes
+            pendingDoubleTaps.withLock { $0 = releaseTimes }
         }
     }
 
