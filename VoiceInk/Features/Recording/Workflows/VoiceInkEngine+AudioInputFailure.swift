@@ -20,7 +20,14 @@ struct AudioInputFailurePresentation {
         return AudioInputFailurePresentation(
             title: title,
             actionLabel: String(localized: "Audio Settings"),
-            action: AudioSetupNavigator.openAudioSettings
+            action: {
+                NotificationCenter.default.post(
+                    name: .navigateToDestination,
+                    object: nil,
+                    userInfo: ["destination": "Settings"]
+                )
+                NotificationCenter.default.post(name: .showMainWindowRequested, object: nil)
+            }
         )
     }
 

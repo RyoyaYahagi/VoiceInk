@@ -6,13 +6,15 @@ enum BackupImporter {
 
     @MainActor
     static func apply(
-        _ backup: BackupFile, categories: Set<BackupCategory>, enhancementService: AIEnhancementService,
-        recordingShortcutManager: RecordingShortcutManager, menuBarManager: MenuBarManager,
-        mediaController: MediaController, playbackController: PlaybackController, recorderUIManager: RecorderUIManager,
-        modelContext: ModelContext, transcriptionModelManager: TranscriptionModelManager
+        _ backup: BackupFile,
+        categories: Set<BackupCategory>,
+        recordingShortcutManager: RecordingShortcutManager,
+        menuBarManager: MenuBarManager,
+        mediaController: MediaController,
+        playbackController: PlaybackController,
+        recorderUIManager: RecorderUIManager,
+        modelContext: ModelContext
     ) async throws {
-        var shouldRepairModePromptSelections = false
-
         if categories.contains(.dictionary) {
             try await importDictionary(from: backup, modelContext: modelContext)
         }
@@ -27,60 +29,16 @@ enum BackupImporter {
                 recorderUIManager: recorderUIManager
             )
         }
-
-        if categories.contains(.prompts) {
-            enhancementService.customPrompts = backup.customPrompts
-            shouldRepairModePromptSelections = true
-            print("Successfully imported \(backup.customPrompts.count) prompts.")
-        }
-
-        if categories.contains(.modes) {
-            let modeManager = ModeManager.shared
-            for config in modeManager.configurations {
-                ShortcutStore.removeShortcutStorage(for: .mode(config.id))
-            }
-
-            modeManager.configurations = backup.modeConfigs
-            let importedModeIds = Set(backup.modeConfigs.map(\.id))
-
-            if let shortcuts = backup.modeShortcuts {
-                for (idString, shortcutBackup) in shortcuts {
-                    guard
-                        let id = UUID(uuidString: idString),
-                        importedModeIds.contains(id)
-                    else {
-                        continue
-                    }
-
-                    ShortcutStore.setShortcut(shortcutBackup.shortcut, for: .mode(id))
-                }
-            }
-
-            modeManager.saveConfigurations()
-            shouldRepairModePromptSelections = true
-
-            if let customEmojis = backup.customEmojis {
-                let emojiManager = EmojiManager.shared
-                for emoji in customEmojis {
-                    _ = emojiManager.addCustomEmoji(emoji)
-                }
-            }
-            print("Successfully imported \(backup.modeConfigs.count) Mode configurations.")
-        }
-
-        if shouldRepairModePromptSelections {
-            enhancementService.repairModePromptSelections()
-        }
-
-        if categories.contains(.customModels) {
-            importCustomModels(backup.customCloudModels, transcriptionModelManager: transcriptionModelManager)
-        }
     }
 
     @MainActor
     private static func importGeneral(
-        _ general: GeneralBackup?, recordingShortcutManager: RecordingShortcutManager, menuBarManager: MenuBarManager,
-        mediaController: MediaController, playbackController: PlaybackController, recorderUIManager: RecorderUIManager
+        _ general: GeneralBackup?,
+        recordingShortcutManager: RecordingShortcutManager,
+        menuBarManager: MenuBarManager,
+        mediaController: MediaController,
+        playbackController: PlaybackController,
+        recorderUIManager: RecorderUIManager
     ) {
         guard let general else {
             print("No general settings found in the imported file.")
@@ -97,9 +55,6 @@ enum BackupImporter {
         }
         if let pasteShortcut = general.pasteLastTranscriptionShortcut {
             ShortcutStore.setShortcut(pasteShortcut.shortcut, for: .pasteLastTranscription)
-        }
-        if let pasteEnhancementShortcut = general.pasteLastEnhancementShortcut {
-            ShortcutStore.setShortcut(pasteEnhancementShortcut.shortcut, for: .pasteLastEnhancement)
         }
         if let retryShortcut = general.retryLastTranscriptionShortcut {
             ShortcutStore.setShortcut(retryShortcut.shortcut, for: .retryLastTranscription)
@@ -208,11 +163,7 @@ enum BackupImporter {
             UserDefaults.standard.set(AutoLearnSettings.clampedMinimumCorrections(minimumCorrections),
                 forKey: AutoLearnSettings.minimumCorrectionsKey)
         }
-        let reviewMode = general.autoLearnAIReviewMode.flatMap(AutoLearnSettings.AIReviewMode.init(rawValue:))
-        if let reviewMode {
-            UserDefaults.standard.set(reviewMode.rawValue, forKey: AutoLearnSettings.aiReviewModeKey)
-        }
-        if general.isAutoLearnDictionaryEnabled != nil || general.autoLearnMinimumCorrections != nil || reviewMode != nil {
+        if general.isAutoLearnDictionaryEnabled != nil || general.autoLearnMinimumCorrections != nil {
             Task {
                 if let autoLearnEnabled = general.isAutoLearnDictionaryEnabled {
                     await AutoLearnService.shared.settingDidChange(isEnabled: autoLearnEnabled)
@@ -264,21 +215,4 @@ enum BackupImporter {
             print("Skipped \(result.summary.skippedEntryCount) dictionary entries.")
         }
     }
-
-    @MainActor
-    private static func importCustomModels(
-        _ models: [CustomModelBackup]?, transcriptionModelManager: TranscriptionModelManager
-    ) {
-        guard let models else {
-            print("No custom models found in the imported file.")
-            return
-        }
-
-        let customModelManager = CustomCloudModelManager.shared
-        customModelManager.customModels = models.map { $0.makeModel() }
-        customModelManager.saveCustomModels()
-        transcriptionModelManager.refreshAllAvailableModels()
-        print("Successfully imported \(models.count) custom model definitions.")
-    }
-
 }

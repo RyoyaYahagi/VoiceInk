@@ -135,7 +135,6 @@ struct TranscriptionInfoPanel: View {
                         requestMessageBlock(title: "User Message", message: userMsg)
                     }
 
-                    aiRequestTokenEstimate
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .hoverCopyButton(
@@ -163,29 +162,6 @@ struct TranscriptionInfoPanel: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(HistoryCardBackground())
         }
-    }
-
-    private var aiRequestTokenEstimate: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "number")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.secondary)
-
-            Text("Around \(estimatedAIRequestTokenCount.formatted()) tokens")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.secondary)
-                .textSelection(.enabled)
-        }
-        .help("Token count is estimated from the request text.")
-    }
-
-    private var estimatedAIRequestTokenCount: Int {
-        EstimatedTokenCounter.count(
-            in: [
-                transcription.aiRequestSystemMessage,
-                transcription.aiRequestUserMessage,
-            ]
-        ) ?? 0
     }
 
     private var fullRequestText: String {

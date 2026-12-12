@@ -45,10 +45,6 @@ enum ShortcutMigration {
             migrateLegacyKeyboardShortcut(for: action)
         }
 
-        for config in ModeManager.shared.configurations {
-            migrateLegacyKeyboardShortcut(for: .mode(config.id))
-        }
-
         UserDefaults.standard.set(true, forKey: migrationKey)
     }
 
@@ -259,8 +255,6 @@ enum ShortcutMigration {
             return ["toggleMiniRecorder2"]
         case .pasteLastTranscription:
             return ["pasteLastTranscription"]
-        case .pasteLastEnhancement:
-            return ["pasteLastEnhancement"]
         case .retryLastTranscription:
             return ["retryLastTranscription"]
         case .cancelRecorder:
@@ -269,9 +263,7 @@ enum ShortcutMigration {
             return ["openHistoryWindow"]
         case .quickAddToDictionary:
             return ["quickAddToDictionary"]
-        case .mode(let id):
-            return ["mode_\(id.uuidString)", "powerMode_\(id.uuidString)"]
-        case .recorderPanelEscape, .recorderPanelReturn, .recorderPanelMode:
+        case .recorderPanelEscape, .recorderPanelReturn:
             return []
         }
     }

@@ -9,7 +9,6 @@ final class RecorderPanelShortcutManager: ObservableObject {
     private var visibilityTask: Task<Void, Never>?
     private var shortcutChangeObserver: NSObjectProtocol?
     private var settingsChangeObserver: NSObjectProtocol?
-    private var modeAvailabilityObserver: NSObjectProtocol?
     private var recordingStateCancellable: AnyCancellable?
     private var observedSendKey: FinishAndSendKey
     private let visibleRecorderMonitor: ShortcutMonitor
@@ -48,14 +47,6 @@ final class RecorderPanelShortcutManager: ObservableObject {
                 self.observedSendKey = sendKey
                 self.refreshVisibleShortcuts(reason: "send-key-changed")
             }
-        }
-        // Enabling or disabling modes changes which cancellation chords are reserved.
-        modeAvailabilityObserver = NotificationCenter.default.addObserver(
-            forName: .modeShortcutAvailabilityDidChange,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.refreshVisibleShortcuts(reason: "mode-availability") }
         }
         setupVisibilityObserver()
         recordingStateCancellable = recorderUIManager.recordingStatePublisher?.sink { [weak self] state in
@@ -98,10 +89,6 @@ final class RecorderPanelShortcutManager: ObservableObject {
         }
     }
 
-    private var canUseModeShortcuts: Bool {
-        !ModeManager.shared.enabledConfigurations.isEmpty
-    }
-
     private func resetEscapeState() {
         firstEscapePressTime = nil
         activeEscapePressID = nil
@@ -137,19 +124,9 @@ final class RecorderPanelShortcutManager: ObservableObject {
             shortcuts[.recorderPanelReturn] = .key(keyCode: UInt16(kVK_Return), modifierFlags: [])
         }
 
-        if canUseModeShortcuts {
-            for (index, keyCode) in Self.digitKeyCodes.enumerated() {
-                shortcuts[.recorderPanelMode(index)] = .key(
-                    keyCode: keyCode,
-                    modifierFlags: [.option]
-                )
-            }
-        }
-
         // Exact assignments take priority over cancellation with recording modifiers.
         let reservedActions = [ShortcutAction.primaryRecording, .secondaryRecording]
             + ShortcutAction.globalUtilityActions
-            + ModeManager.shared.enabledConfigurations.map { ShortcutAction.mode($0.id) }
         let reservedShortcuts = Array(ShortcutStore.shortcuts(for: reservedActions).values)
             + shortcuts.filter { $0.key != .cancelRecorder && $0.key != .recorderPanelEscape }.map(\.value)
 
@@ -195,8 +172,6 @@ final class RecorderPanelShortcutManager: ObservableObject {
             } else {
                 ShortcutDiagnostics.notice("panel action=recorderPanelReturn result=ignored reason=send-key-disabled")
             }
-        case .recorderPanelMode(let index):
-            handleModeSelectionShortcut(index: index)
         default:
             break
         }
@@ -255,34 +230,12 @@ final class RecorderPanelShortcutManager: ObservableObject {
         )
     }
 
-    private func handleModeSelectionShortcut(index: Int) {
-        guard canUseModeShortcuts else {
-            ShortcutDiagnostics.notice("panel action=recorderPanelMode_\(index) result=ignored reason=no-enabled-modes")
-            return
-        }
-
-        let modeManager = ModeManager.shared
-        let availableConfigurations = modeManager.enabledConfigurations
-
-        guard index < availableConfigurations.count else {
-            ShortcutDiagnostics.notice("panel action=recorderPanelMode_\(index) result=ignored reason=mode-unavailable")
-            return
-        }
-
-        let selectedConfig = availableConfigurations[index]
-        ShortcutDiagnostics.notice("panel action=recorderPanelMode_\(index) result=mode-selected modeID=\(selectedConfig.id)")
-        modeManager.setActiveConfiguration(selectedConfig)
-    }
-
     isolated deinit {
         if let shortcutChangeObserver {
             NotificationCenter.default.removeObserver(shortcutChangeObserver)
         }
         if let settingsChangeObserver {
             NotificationCenter.default.removeObserver(settingsChangeObserver)
-        }
-        if let modeAvailabilityObserver {
-            NotificationCenter.default.removeObserver(modeAvailabilityObserver)
         }
 
         visibilityTask?.cancel()
@@ -291,17 +244,4 @@ final class RecorderPanelShortcutManager: ObservableObject {
         registrationCache.clear()
         resetEscapeState()
     }
-
-    private static let digitKeyCodes: [UInt16] = [
-        UInt16(kVK_ANSI_1),
-        UInt16(kVK_ANSI_2),
-        UInt16(kVK_ANSI_3),
-        UInt16(kVK_ANSI_4),
-        UInt16(kVK_ANSI_5),
-        UInt16(kVK_ANSI_6),
-        UInt16(kVK_ANSI_7),
-        UInt16(kVK_ANSI_8),
-        UInt16(kVK_ANSI_9),
-        UInt16(kVK_ANSI_0),
-    ]
 }

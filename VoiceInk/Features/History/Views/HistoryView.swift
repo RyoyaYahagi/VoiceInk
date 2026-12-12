@@ -223,10 +223,6 @@ struct HistoryView: View {
 
                 Spacer(minLength: 8)
 
-                HistoryCommandButton("Analyze", systemImage: "chart.bar.xaxis") {
-                    activePanel = .analysis
-                }
-
                 HistoryCommandButton("Export", systemImage: "square.and.arrow.up") {
                     exportService.exportTranscriptionsToCSV(transcriptions: Array(selectedTranscriptions))
                 }
@@ -292,12 +288,6 @@ struct HistoryView: View {
     private var panelContent: some View {
         if let activePanel {
             switch activePanel {
-            case .analysis:
-                HistoryAnalysisPanelView(
-                    transcriptions: Array(selectedTranscriptions),
-                    onClose: { self.activePanel = nil }
-                )
-                .id(selectedTranscriptions.count)
             case .settings:
                 HistorySettingsPanel(onClose: { self.activePanel = nil })
             }
@@ -426,6 +416,5 @@ struct HistoryView: View {
 }
 
 private enum HistoryPanel {
-    case analysis
     case settings
 }

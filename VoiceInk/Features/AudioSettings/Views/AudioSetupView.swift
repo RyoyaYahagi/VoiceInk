@@ -9,48 +9,64 @@ struct AudioSetupView: View {
     @State private var microphoneSourceBeforePriorityOrder: MicrophoneSourceSelection = .systemDefault
     @State private var refreshIconRotation = 0.0
 
+    var embeddedInForm: Bool = false
+
     var body: some View {
-        Form {
-            Section {
-                inputSettingsRows
-            } header: {
-                Text("Audio Input")
-            }
-
-            if usesPriorityOrder {
-                Section {
-                    priorityOrderRows
-                } header: {
-                    Text("Priority Order")
+        if embeddedInForm {
+            audioSections
+                .onAppear {
+                    if !usesPriorityOrder {
+                        microphoneSourceBeforePriorityOrder = currentMicrophoneSource
+                    }
                 }
+        } else {
+            Form {
+                audioSections
             }
-
-            Section {
-                CustomSoundSettingsView()
-            } header: {
-                Text("Recording Sounds")
-            }
-
-            Section {
-                Toggle("Mute Audio While Recording", isOn: $mediaController.isSystemMuteEnabled)
-
-                Toggle("Pause Media While Recording", isOn: $playbackController.isPauseMediaEnabled)
-
-                LabeledContent("Resume Delay") {
-                    resumeDelayMenu
-                        .disabled(!canEditResumeDelay)
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .onAppear {
+                if !usesPriorityOrder {
+                    microphoneSourceBeforePriorityOrder = currentMicrophoneSource
                 }
-                .foregroundStyle(canEditResumeDelay ? .primary : .secondary)
-            } header: {
-                Text("Recording Behavior")
             }
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .onAppear {
-            if !usesPriorityOrder {
-                microphoneSourceBeforePriorityOrder = currentMicrophoneSource
+    }
+
+    @ViewBuilder
+    private var audioSections: some View {
+        Section {
+            inputSettingsRows
+        } header: {
+            Text("Audio Input")
+        }
+
+        if usesPriorityOrder {
+            Section {
+                priorityOrderRows
+            } header: {
+                Text("Priority Order")
             }
+        }
+
+        Section {
+            CustomSoundSettingsView()
+        } header: {
+            Text("Recording Sounds")
+        }
+
+        Section {
+            Toggle("Mute Audio While Recording", isOn: $mediaController.isSystemMuteEnabled)
+
+            Toggle("Pause Media While Recording", isOn: $playbackController.isPauseMediaEnabled)
+
+            LabeledContent("Resume Delay") {
+                resumeDelayMenu
+                    .disabled(!canEditResumeDelay)
+            }
+            .foregroundStyle(canEditResumeDelay ? .primary : .secondary)
+        } header: {
+            Text("Recording Behavior")
         }
     }
 

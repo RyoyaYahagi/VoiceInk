@@ -23,10 +23,8 @@ class RecordingShortcutManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(primaryRecordingShortcutMode.rawValue, forKey: "primaryRecordingShortcutMode")
             ShortcutDiagnostics.notice("configuration action=primaryRecording mode=\(primaryRecordingShortcutMode.rawValue)")
-            primaryRecordingShortcutModeSource.primaryMode = primaryRecordingShortcutMode
             shortcutModeHandler.resetShortcutState(for: .primaryRecording)
             shortcutMonitor.resetShortcutStates(for: [.primaryRecording])
-            modeShortcutManager.recordingModeDidChange()
             updateStandaloneModifierActions()
         }
     }
@@ -42,12 +40,10 @@ class RecordingShortcutManager: ObservableObject {
     private var engine: VoiceInkEngine
     private var recorderUIManager: RecorderUIManager
     private var recorderPanelShortcutManager: RecorderPanelShortcutManager
-    private let modeShortcutManager: ModeShortcutManager
     private let shortcutMonitor: ShortcutMonitor
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var shortcutChangeObserver: NSObjectProtocol?
     private let shortcutModeHandler: RecordingShortcutModeHandler
-    private let primaryRecordingShortcutModeSource: RecordingShortcutModeSource
 
     enum Mode: String, CaseIterable {
         case toggle = "toggle"
@@ -117,16 +113,12 @@ class RecordingShortcutManager: ObservableObject {
             finishHeldRecording: {
                 recorderUIManager.finishHeldShortcutRecording()
             },
-            toggleRecorderPanel: { modeId in
-                await recorderUIManager.toggleRecorderPanel(modeId: modeId)
+            toggleRecorderPanel: {
+                await recorderUIManager.toggleRecorderPanel()
             },
             cancelRecording: {
                 await recorderUIManager.cancelRecording()
             }
-        )
-
-        let primaryRecordingShortcutModeSource = RecordingShortcutModeSource(
-            primaryMode: primaryRecordingShortcutMode
         )
 
         self.engine = engine
@@ -142,13 +134,6 @@ class RecordingShortcutManager: ObservableObject {
             }
         )
         self.shortcutModeHandler = shortcutModeHandler
-        self.primaryRecordingShortcutModeSource = primaryRecordingShortcutModeSource
-        self.modeShortcutManager = ModeShortcutManager(
-            modeProvider: {
-                primaryRecordingShortcutModeSource.primaryMode
-            },
-            shortcutModeHandler: shortcutModeHandler
-        )
 
         shortcutChangeObserver = NotificationCenter.default.addObserver(
             forName: ShortcutStore.shortcutDidChange,
@@ -285,14 +270,11 @@ class RecordingShortcutManager: ObservableObject {
         switch action {
         case .pasteLastTranscription:
             LastTranscriptionService.pasteLastTranscription(from: engine.modelContext)
-        case .pasteLastEnhancement:
-            LastTranscriptionService.pasteLastEnhancement(from: engine.modelContext)
         case .retryLastTranscription:
             LastTranscriptionService.retryLastTranscription(
                 from: engine.modelContext,
                 transcriptionModelManager: engine.transcriptionModelManager,
-                serviceRegistry: engine.serviceRegistry,
-                enhancementService: engine.enhancementService
+                serviceRegistry: engine.serviceRegistry
             )
         case .openQuickHistory:
             QuickHistoryController.shared.show(modelContext: engine.modelContext, engine: engine)
@@ -349,15 +331,6 @@ class RecordingShortcutManager: ObservableObject {
 }
 
 @MainActor
-private final class RecordingShortcutModeSource {
-    var primaryMode: RecordingShortcutManager.Mode
-
-    init(primaryMode: RecordingShortcutManager.Mode) {
-        self.primaryMode = primaryMode
-    }
-}
-
-@MainActor
 final class RecordingShortcutModeHandler {
     // Tap callbacks read these snapshots without waiting for the main actor.
     private nonisolated let heldShortcut = OSAllocatedUnfairLock<Shortcut?>(initialState: nil)
@@ -378,7 +351,7 @@ final class RecordingShortcutModeHandler {
     private let recordingState: @MainActor () -> RecordingState
     private let isShortcutHeld: @MainActor (ShortcutAction) -> Bool
     private let finishHeldRecording: @MainActor () -> Void
-    private let toggleRecorderPanel: @MainActor (UUID?) async -> Void
+    private let toggleRecorderPanel: @MainActor () async -> Void
     private let cancelRecording: @MainActor () async -> Void
 
     private var shortcutPressStartTime: TimeInterval?
@@ -415,7 +388,7 @@ final class RecordingShortcutModeHandler {
         recordingState: @escaping @MainActor () -> RecordingState,
         isShortcutHeld: @escaping @MainActor (ShortcutAction) -> Bool,
         finishHeldRecording: @escaping @MainActor () -> Void,
-        toggleRecorderPanel: @escaping @MainActor (UUID?) async -> Void,
+        toggleRecorderPanel: @escaping @MainActor () async -> Void,
         cancelRecording: @escaping @MainActor () async -> Void
     ) {
         self.canHandleShortcutAction = canHandleShortcutAction
@@ -493,8 +466,7 @@ final class RecordingShortcutModeHandler {
     func handleShortcutDown(
         action: ShortcutAction,
         eventTime: TimeInterval,
-        mode: RecordingShortcutManager.Mode,
-        modeId: UUID? = nil
+        mode: RecordingShortcutManager.Mode
     ) async {
         if isShortcutPressed, let activeAction = activeRecordingShortcutAction {
             guard !isShortcutHeld(activeAction) else {
@@ -534,7 +506,7 @@ final class RecordingShortcutModeHandler {
                 return
             }
             logDecision(action, phase: "down", result: "toggle-recorder", detail: "mode=toggle")
-            await toggleRecorderPanel(modeId)
+            await toggleRecorderPanel()
 
         case .hybrid:
             if wasHandsFreeRecording {
@@ -543,7 +515,7 @@ final class RecordingShortcutModeHandler {
                     return
                 }
                 logDecision(action, phase: "down", result: "stop-hands-free", detail: "mode=\(mode.rawValue)")
-                await toggleRecorderPanel(modeId)
+                await toggleRecorderPanel()
                 return
             }
 
@@ -553,7 +525,7 @@ final class RecordingShortcutModeHandler {
                     return
                 }
                 logDecision(action, phase: "down", result: "start-recording", detail: "mode=\(mode.rawValue)")
-                await toggleRecorderPanel(modeId)
+                await toggleRecorderPanel()
             } else {
                 logDecision(action, phase: "down", result: "wait-for-release", detail: "mode=\(mode.rawValue)")
             }
@@ -565,7 +537,7 @@ final class RecordingShortcutModeHandler {
                     return
                 }
                 logDecision(action, phase: "down", result: "start-recording", detail: "mode=pushToTalk")
-                await toggleRecorderPanel(modeId)
+                await toggleRecorderPanel()
             } else {
                 logDecision(action, phase: "down", result: "recorder-already-visible", detail: "mode=pushToTalk")
             }
@@ -578,8 +550,7 @@ final class RecordingShortcutModeHandler {
     func handleShortcutUp(
         action: ShortcutAction,
         eventTime: TimeInterval,
-        mode: RecordingShortcutManager.Mode,
-        modeId: UUID? = nil
+        mode: RecordingShortcutManager.Mode
     ) async {
         guard isShortcutPressed, activeRecordingShortcutAction == action else {
             logDecision(action, phase: "up", result: "ignored-no-matching-press")
@@ -607,7 +578,7 @@ final class RecordingShortcutModeHandler {
                     return
                 }
                 logDecision(action, phase: "up", result: "stop-recording", detail: "mode=pushToTalk")
-                await toggleRecorderPanel(modeId)
+                await toggleRecorderPanel()
             } else {
                 logDecision(action, phase: "up", result: "recorder-hidden", detail: "mode=pushToTalk")
             }
@@ -619,7 +590,7 @@ final class RecordingShortcutModeHandler {
                     return
                 }
                 logDecision(action, phase: "up", result: "stop-recording", detail: "mode=hybrid duration=\(String(format: "%.3f", pressDuration))")
-                await toggleRecorderPanel(modeId)
+                await toggleRecorderPanel()
             } else if isActiveRecordingSession {
                 logDecision(action, phase: "up", result: "hands-free", detail: "mode=hybrid duration=\(String(format: "%.3f", pressDuration))")
             } else {
@@ -640,7 +611,7 @@ final class RecordingShortcutModeHandler {
                 eventTime - firstRelease <= Self.doubleTapThreshold
             {
                 logDecision(action, phase: "up", result: "double-tap-triggered", detail: "interval=\(String(format: "%.3f", eventTime - firstRelease))")
-                await toggleRecorderPanel(modeId)
+                await toggleRecorderPanel()
             } else {
                 logDecision(action, phase: "up", result: "waiting-second-tap")
                 pendingDoubleTapReleaseTimes[action] = eventTime

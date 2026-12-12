@@ -58,29 +58,16 @@ struct AppSidebar: View {
 
 private extension ViewType {
     var title: LocalizedStringKey {
-        switch self {
-        case .transcribeAudio:
-            return "Transcribe"
-        case .history:
-            return "History"
-        default:
-            return LocalizedStringKey(rawValue)
-        }
+        LocalizedStringKey(rawValue)
     }
 
     static let primaryItems: [ViewType] = [
-        .dashboard,
-        .modes,
-        .transcribeAudio,
         .history,
         .dictionary,
-        .models,
-        .audio,
     ]
 
     static let secondaryItems: [ViewType] = [
         .settings,
-        .license,
     ]
 
     static func assertSidebarItemsCoverAllCases() {
@@ -92,38 +79,20 @@ private extension ViewType {
 
     var icon: String {
         switch self {
-        case .dashboard: return "gauge.medium"
-        case .transcribeAudio: return "waveform.path"
         case .history: return "doc.text.fill"
-        case .models: return "cpu"
-        case .modes: return "sparkles.square.fill.on.square"
-        case .audio: return "mic.fill"
         case .dictionary: return "text.book.closed.fill"
         case .settings: return "gearshape.fill"
-        case .license: return "checkmark.seal.fill"
         }
     }
 
     var sidebarIconStyle: SidebarIconStyle {
         switch self {
-        case .dashboard:
-            return .init(background: AppTheme.Sidebar.dashboard)
-        case .modes:
-            return .init(background: AppTheme.Sidebar.modes)
-        case .models:
-            return .init(background: AppTheme.Sidebar.models)
-        case .audio:
-            return .init(background: AppTheme.Sidebar.fallback)
-        case .dictionary:
-            return .init(background: AppTheme.Sidebar.dictionary)
         case .history:
             return .init(background: AppTheme.Sidebar.audio)
-        case .transcribeAudio:
-            return .init(background: AppTheme.Sidebar.transcribeAudio)
+        case .dictionary:
+            return .init(background: AppTheme.Sidebar.dictionary)
         case .settings:
             return .init(background: AppTheme.Sidebar.fallback)
-        case .license:
-            return .init(background: AppTheme.Sidebar.license)
         }
     }
 }
