@@ -48,7 +48,7 @@ enum LanguageDictionary {
         "tr", "tt", "uk", "ur", "uz", "vi", "yi", "yo", "yue", "zh",
     ]
 
-    static func forProvider(isMultilingual: Bool, provider: ModelProvider = .whisper) -> [String: String] {
+    static func forProvider(isMultilingual: Bool, provider: ModelProvider = .localHaas) -> [String: String] {
         if !isMultilingual {
             return ["en": "English"]
         }
@@ -61,24 +61,8 @@ enum LanguageDictionary {
         }
 
         switch provider {
-        case .whisper:
-            return languages(matching: whisperLanguageCodes)
-
-        case .nativeApple:
-            return appleNative
-
-        case .fluidAudio:
-            let codes = [
-                "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr",
-                "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro",
-                "ru", "sk", "sl", "sv", "uk",
-            ]
-            var filtered = all.filter { codes.contains($0.key) }
-            filtered["auto"] = "Auto-detect"
-            return filtered
-
-        default:
-            return all
+        case .localHaas:
+            return ["auto": "Auto-detect", "ja": "Japanese"]
         }
     }
 

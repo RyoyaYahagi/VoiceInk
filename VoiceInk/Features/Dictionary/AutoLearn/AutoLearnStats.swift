@@ -34,38 +34,21 @@ struct AutoLearnCaptureStatEntry: Codable, Identifiable {
     var candidatesQueued = 0
 }
 
-/// Per-month review runs and their request/response sizes. Text is never stored.
-struct AutoLearnReviewUsageEntry: Codable, Identifiable {
-    var id: String { month }
-    let month: String
-    var provider = ""
-    var modelName = ""
-    var reviewRuns = 0
-    var reviewedCandidates = 0
-    var requestChars = 0
-    var responseChars = 0
-}
-
 @MainActor
 final class AutoLearnStatsStore: ObservableObject {
     static let shared = AutoLearnStatsStore()
 
     @Published private(set) var captureEntries: [AutoLearnCaptureStatEntry]
-    @Published private(set) var reviewEntries: [AutoLearnReviewUsageEntry]
     @Published private(set) var healthRecords: [AutoLearnAppHealthRecord]
 
     private let defaults: UserDefaults
     private let captureKey = "VoiceInkAutoLearnCaptureStatsV1"
-    private let reviewKey = "VoiceInkAutoLearnReviewUsageV1"
     private let healthKey = "VoiceInkAutoLearnAppHealthV1"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         captureEntries = defaults.data(forKey: captureKey).flatMap {
             try? JSONDecoder().decode([AutoLearnCaptureStatEntry].self, from: $0)
-        } ?? []
-        reviewEntries = defaults.data(forKey: reviewKey).flatMap {
-            try? JSONDecoder().decode([AutoLearnReviewUsageEntry].self, from: $0)
         } ?? []
         healthRecords = defaults.data(forKey: healthKey).flatMap {
             try? JSONDecoder().decode([AutoLearnAppHealthRecord].self, from: $0)
@@ -151,33 +134,6 @@ final class AutoLearnStatsStore: ObservableObject {
         upsert(app: app, month: Self.month(for: date)) { $0.candidatesQueued += count }
     }
 
-    // MARK: Review usage
-
-    func recordReviewRun(
-        provider: String,
-        modelName: String,
-        candidates: Int,
-        requestChars: Int,
-        responseChars: Int,
-        date: Date = Date()
-    ) {
-        let month = Self.month(for: date)
-        let index: Int
-        if let existing = reviewEntries.firstIndex(where: { $0.month == month }) {
-            index = existing
-        } else {
-            reviewEntries.append(AutoLearnReviewUsageEntry(month: month))
-            index = reviewEntries.count - 1
-        }
-        reviewEntries[index].provider = provider
-        reviewEntries[index].modelName = modelName
-        reviewEntries[index].reviewRuns += 1
-        reviewEntries[index].reviewedCandidates += candidates
-        reviewEntries[index].requestChars += max(0, requestChars)
-        reviewEntries[index].responseChars += max(0, responseChars)
-        pruneAndPersistReview()
-    }
-
     // MARK: Private
 
     private func upsert(
@@ -209,13 +165,6 @@ final class AutoLearnStatsStore: ObservableObject {
         }
     }
 
-    private func pruneAndPersistReview() {
-        let months = Set(reviewEntries.map(\.month)).sorted().suffix(24)
-        reviewEntries = reviewEntries.filter { months.contains($0.month) }.sorted { $0.month > $1.month }
-        if let data = try? JSONEncoder().encode(reviewEntries) {
-            defaults.set(data, forKey: reviewKey)
-        }
-    }
 }
 
 @MainActor

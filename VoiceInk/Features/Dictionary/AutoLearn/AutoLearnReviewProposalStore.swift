@@ -8,12 +8,10 @@ actor AutoLearnReviewProposalStore {
         var suggestionOrder: Int?
         var originalContext: String? = nil
         var correctedContext: String? = nil
-        var aiReviewConfigurationID: String? = nil
 
         func decision(replacementText: String) -> AutoLearnReviewDecision {
             AutoLearnReviewDecision(candidateID: candidateID, learningAction: .addReplacementOnly,
-                incorrectTextToReplace: text, correctedVocabularyTerm: replacementText,
-                aiReviewConfigurationID: aiReviewConfigurationID)
+                incorrectTextToReplace: text, correctedVocabularyTerm: replacementText)
         }
     }
 
@@ -23,13 +21,6 @@ actor AutoLearnReviewProposalStore {
         var originals: [ObservedOriginal]
         var lastObservationID: UUID? = nil
         var observationIDs: Set<UUID>? = nil
-        var reviewConfigurationID: String? = nil
-
-        var configurationID: String? {
-            let id = reviewConfigurationID ?? originals.first?.aiReviewConfigurationID
-            // Legacy approvals remain valid for the same provider/model.
-            return id?.replacingOccurrences(of: "legacy-2.21|", with: "pairs-v3|", options: .anchored)
-        }
     }
 
     private struct StoredState: Codable {
@@ -95,13 +86,12 @@ actor AutoLearnReviewProposalStore {
                 original.suggestionOrder != nil
                     && !superseded.contains(Self.correctionKey(source: original.text, destination: correction.replacementText))
                     && AutoLearnReviewEligibility.accepts(source: original.text,
-                        destination: correction.replacementText, aiReviewConfigurationID: original.aiReviewConfigurationID)
+                        destination: correction.replacementText)
             }
             guard let order = ready.compactMap(\.suggestionOrder).min() else { return nil }
             return (order, AutoLearnSuggestion(replacementText: correction.replacementText,
                 originals: ready.map { .init(id: $0.id, text: $0.text,
-                    originalContext: $0.originalContext, correctedContext: $0.correctedContext,
-                    aiReviewConfigurationID: $0.aiReviewConfigurationID) }))
+                    originalContext: $0.originalContext, correctedContext: $0.correctedContext) }))
         }.sorted {
             $0.order == $1.order ? $0.suggestion.id < $1.suggestion.id : $0.order < $1.order
         }.map(\.suggestion)
@@ -155,8 +145,7 @@ actor AutoLearnReviewProposalStore {
         decisions: [AutoLearnReviewDecision] = [],
         candidates: [AutoLearnReviewCandidate] = [],
         minimumCorrections: Int,
-        eligibleDecisions: [AutoLearnReviewDecision],
-        reviewerSelection: AutoLearnSettings.ReviewerSelection?
+        eligibleDecisions: [AutoLearnReviewDecision]
     ) throws -> Int {
         try loadIfNeeded()
         let threshold = AutoLearnSettings.clampedMinimumCorrections(minimumCorrections)
@@ -174,9 +163,7 @@ actor AutoLearnReviewProposalStore {
                 let candidate = candidatesByID[decision.candidateID],
                 let source = decision.incorrectTextToReplace,
                 let destination = decision.correctedVocabularyTerm,
-                AutoLearnReviewEligibility.accepts(source: source, destination: destination,
-                    aiReviewConfigurationID: decision.aiReviewConfigurationID,
-                    reviewerSelection: reviewerSelection),
+                AutoLearnReviewEligibility.accepts(source: source, destination: destination),
                 eligiblePairs.contains(Self.correctionKey(source: source, destination: destination)),
                 !updatedDismissedPairs.contains(Self.correctionKey(source: source, destination: destination))
             else { continue }
@@ -184,14 +171,9 @@ actor AutoLearnReviewProposalStore {
             let replacementText = WordReplacementVariants.destinationKey(for: destination)
             let sourceKey = WordReplacementVariants.key(for: source)
             let index: Int
-            let configurationID = decision.aiReviewConfigurationID?.replacingOccurrences(
-                of: "legacy-2.21|", with: "pairs-v3|", options: .anchored)
-            // A newer target supersedes this reviewer's conflicting proposal only.
-            // Switching reviewers must not dismiss another configuration's history.
             var emptiedGroupIndices: [Int] = []
             for otherIndex in corrections.indices
             where corrections[otherIndex].replacementText != replacementText
-                && corrections[otherIndex].configurationID == configurationID
                 && !corrections[otherIndex].originals.isEmpty {
                 corrections[otherIndex].originals.removeAll {
                     WordReplacementVariants.key(for: $0.text) == sourceKey
@@ -204,13 +186,12 @@ actor AutoLearnReviewProposalStore {
                 corrections.remove(at: emptiedIndex)
             }
             if let existing = corrections.firstIndex(where: {
-                $0.replacementText == replacementText && $0.configurationID == configurationID
+                $0.replacementText == replacementText
             }) {
                 index = existing
             } else {
                 index = corrections.endIndex
-                corrections.append(CountedReplacement(replacementText: replacementText, count: 0,
-                    originals: [], reviewConfigurationID: configurationID))
+                corrections.append(CountedReplacement(replacementText: replacementText, count: 0, originals: []))
             }
             var correction = corrections[index]
             var isNewCandidate = true
@@ -221,7 +202,6 @@ actor AutoLearnReviewProposalStore {
                 correction.originals[existing].candidateID = candidate.candidateID
                 correction.originals[existing].originalContext = candidate.originalText
                 correction.originals[existing].correctedContext = candidate.correctedText
-                correction.originals[existing].aiReviewConfigurationID = decision.aiReviewConfigurationID
             } else {
                 correction.originals.append(ObservedOriginal(id: UUID(), candidateID: candidate.candidateID,
                     text: source.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -391,8 +371,7 @@ actor AutoLearnReviewProposalStore {
                 group.count + AutoLearnSettings.clampedMinimumCorrections(observation.count))
             group.originals.append(ObservedOriginal(id: proposal.id, candidateID: observation.lastCandidateID,
                 text: source, suggestionOrder: nil,
-                originalContext: proposal.originalText, correctedContext: proposal.correctedText,
-                aiReviewConfigurationID: AutoLearnSettings.legacyApprovalConfigurationID))
+                originalContext: proposal.originalText, correctedContext: proposal.correctedText))
             groups[replacement] = group
         }
         for (order, proposal) in proposals.enumerated() {
@@ -408,8 +387,7 @@ actor AutoLearnReviewProposalStore {
             } else {
                 group.originals.append(ObservedOriginal(id: proposal.id, candidateID: proposal.candidateID,
                     text: source, suggestionOrder: order,
-                    originalContext: proposal.originalText, correctedContext: proposal.correctedText,
-                    aiReviewConfigurationID: AutoLearnSettings.legacyApprovalConfigurationID))
+                    originalContext: proposal.originalText, correctedContext: proposal.correctedText))
                 group.count = 3
             }
             groups[replacement] = group
@@ -437,13 +415,12 @@ actor AutoLearnReviewProposalStore {
                 || AutoLearnLocalReviewPolicy.accepts(source: nil, destination: replacement) else { continue }
             let index: Int
             if let existing = groups.firstIndex(where: {
-                $0.replacementText == replacement && $0.configurationID == correction.configurationID
+                $0.replacementText == replacement
             }) {
                 index = existing
             } else {
                 index = groups.endIndex
-                groups.append(CountedReplacement(replacementText: replacement, count: 0,
-                    originals: [], reviewConfigurationID: correction.configurationID))
+                groups.append(CountedReplacement(replacementText: replacement, count: 0, originals: []))
             }
             var group = groups[index]
             group.count = max(group.count, AutoLearnSettings.clampedMinimumCorrections(correction.count))
@@ -492,8 +469,7 @@ actor AutoLearnReviewProposalStore {
         for correction in corrections {
             for original in correction.originals {
                 guard AutoLearnReviewEligibility.accepts(source: original.text,
-                    destination: correction.replacementText,
-                    aiReviewConfigurationID: original.aiReviewConfigurationID) else { continue }
+                    destination: correction.replacementText) else { continue }
                 let sourceKey = WordReplacementVariants.key(for: original.text)
                 let order = original.suggestionOrder ?? -1
                 if let previous = latest[sourceKey], previous.destination != correction.replacementText {

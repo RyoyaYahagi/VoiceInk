@@ -31,15 +31,7 @@ class LastTranscriptionService: ObservableObject {
             return
         }
 
-        // Prefer enhanced text; fallback to original text
-        let textToCopy: String = {
-            if let enhancedText = lastTranscription.enhancedText, !enhancedText.isEmpty {
-                return enhancedText
-            } else {
-                return lastTranscription.text
-            }
-        }()
-
+        let textToCopy = lastTranscription.preferredHistoryText
         let success = ClipboardManager.copyToClipboard(textToCopy)
 
         Task { @MainActor in
@@ -69,33 +61,7 @@ class LastTranscriptionService: ObservableObject {
             return
         }
 
-        let textToPaste = lastTranscription.text
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            CursorPaster.pasteAtCursor(textToPaste)
-        }
-    }
-
-    static func pasteLastEnhancement(from modelContext: ModelContext) {
-        guard let lastTranscription = getLastTranscription(from: modelContext) else {
-            ShortcutDiagnostics.notice("utility action=pasteLastEnhancement result=ignored reason=no-history")
-            Task { @MainActor in
-                NotificationManager.shared.showNotification(
-                    title: String(localized: "No transcription available"),
-                    type: .error
-                )
-            }
-            return
-        }
-
-        // Prefer enhanced text; if unavailable, fallback to original text (which may contain an error message)
-        let textToPaste: String = {
-            if let enhancedText = lastTranscription.enhancedText, !enhancedText.isEmpty {
-                return enhancedText
-            } else {
-                return lastTranscription.text
-            }
-        }()
+        let textToPaste = lastTranscription.preferredHistoryText
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             CursorPaster.pasteAtCursor(textToPaste)
@@ -103,8 +69,9 @@ class LastTranscriptionService: ObservableObject {
     }
 
     static func retryLastTranscription(
-        from modelContext: ModelContext, transcriptionModelManager: TranscriptionModelManager,
-        serviceRegistry: TranscriptionServiceRegistry, enhancementService: AIEnhancementService?
+        from modelContext: ModelContext,
+        transcriptionModelManager: TranscriptionModelManager,
+        serviceRegistry: TranscriptionServiceRegistry
     ) {
         Task { @MainActor in
             guard let lastTranscription = getLastTranscription(from: modelContext),
@@ -120,11 +87,7 @@ class LastTranscriptionService: ObservableObject {
                 return
             }
 
-            guard
-                let transcriptionConfiguration = ModeRuntimeResolver.transcriptionConfiguration(
-                    transcriptionModelManager: transcriptionModelManager
-                )
-            else {
+            guard let model = transcriptionModelManager.currentTranscriptionModel else {
                 ShortcutDiagnostics.notice("utility action=retryLastTranscription result=ignored reason=no-model")
                 NotificationManager.shared.showNotification(
                     title: String(localized: "No transcription model selected"),
@@ -135,34 +98,18 @@ class LastTranscriptionService: ObservableObject {
 
             let transcriptionService = AudioTranscriptionService(
                 modelContext: modelContext,
-                serviceRegistry: serviceRegistry,
-                enhancementService: enhancementService
+                serviceRegistry: serviceRegistry
             )
             do {
                 let result = try await transcriptionService.retranscribeAudio(
                     from: audioURL,
-                    using: transcriptionConfiguration.model
+                    using: model
                 )
-                let newTranscription = result.transcription
-
-                let textToCopy =
-                    result.enhancementFailure == nil && newTranscription.enhancedText?.isEmpty == false
-                    ? newTranscription.enhancedText! : newTranscription.text
-                _ = ClipboardManager.copyToClipboard(textToCopy)
-
-                if let enhancementFailure = result.enhancementFailure {
-                    NotificationManager.shared.showNotification(
-                        title: EnhancementFailureFormatter.transcriptionSavedMessage(
-                            description: enhancementFailure
-                        ),
-                        type: .warning
-                    )
-                } else {
-                    NotificationManager.shared.showNotification(
-                        title: String(localized: "Copied to clipboard"),
-                        type: .success
-                    )
-                }
+                _ = ClipboardManager.copyToClipboard(result.transcription.preferredHistoryText)
+                NotificationManager.shared.showNotification(
+                    title: String(localized: "Copied to clipboard"),
+                    type: .success
+                )
             } catch {
                 let failure = error as NSError
                 ShortcutDiagnostics.error("utility action=retryLastTranscription result=failed domain=\(failure.domain) code=\(failure.code)")

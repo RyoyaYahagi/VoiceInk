@@ -46,8 +46,7 @@ enum CorrectionDiffEngine {
         ",", "!", "?", ";", ":", "…", "(", ")", "[", "]", "{", "}", "\"", "“", "”",
     ]
 
-    static func candidates(from revision: AutoLearnRevision,
-        usesAIReviewer: Bool = AutoLearnSettings.usesAIReviewer) -> [DetectedCorrectionCandidate] {
+    static func candidates(from revision: AutoLearnRevision) -> [DetectedCorrectionCandidate] {
         let original = revision.original.precomposedStringWithCanonicalMapping
         let corrected = revision.corrected.precomposedStringWithCanonicalMapping
         guard original != corrected else { return [] }
@@ -117,9 +116,7 @@ enum CorrectionDiffEngine {
                 continue
             }
 
-            let eligible = usesAIReviewer
-                ? AutoLearnLocalReviewPolicy.fitsLimits(source: pair.source, destination: pair.destination)
-                : AutoLearnLocalReviewPolicy.accepts(source: pair.source, destination: pair.destination)
+            let eligible = AutoLearnLocalReviewPolicy.accepts(source: pair.source, destination: pair.destination)
             guard pair.source != pair.destination, eligible,
                 !pair.source.contains(","),
                 pair.source.count <= AutoLearnLimits.maximumCandidateCharacters,
@@ -139,10 +136,6 @@ enum CorrectionDiffEngine {
         var results: [DetectedCorrectionCandidate] = []
         var destinations = Set<String>()
         for (candidate, pair) in extracted {
-            if usesAIReviewer {
-                results.append(candidate)
-                continue
-            }
             let key = WordReplacementVariants.destinationKey(for: pair.destination)
             if !destinations.contains(key) {
                 guard destinations.count < AutoLearnLimits.maximumSuggestionsPerObservation else { continue }

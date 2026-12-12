@@ -47,69 +47,9 @@ actor AutoLearnService {
         return AutoLearnSettings.clampedMinimumCorrections(defaults.integer(forKey: AutoLearnSettings.minimumCorrectionsKey))
     }
 
-    private var reviewsAutomatically: Bool {
-        !AutoLearnSettings.usesAIReviewer || AutoLearnSettings.aiReviewMode == .automatic
-    }
-
     func pendingReviewState() async throws -> (count: Int, isReviewing: Bool) {
-        var count = try await pendingQueue.outstandingCount()
-        if AutoLearnSettings.usesAIReviewer, AutoLearnSettings.aiReviewMode == .manual {
-            count += try await reviewProposalStore.all().reduce(0) { $0 + $1.originals.count }
-        }
+        let count = try await pendingQueue.outstandingCount()
         return (count, reviewTask != nil)
-    }
-
-    @discardableResult
-    func reviewPendingCorrections() async throws -> Int {
-        guard isEnabled, AutoLearnSettings.usesAIReviewer else { throw EnhancementError.notConfigured }
-        let configuration = AutoLearnSettings.reviewConfigurationID
-        let mode = AutoLearnSettings.aiReviewMode
-        try await prepareForReview()
-        await suggestionThresholdDidChange(scheduleReview: false)
-        guard isEnabled, configuration == AutoLearnSettings.reviewConfigurationID,
-            mode == AutoLearnSettings.aiReviewMode else { throw CancellationError() }
-        await schedulePendingReview(manuallyRequested: true)
-        while let task = reviewTask {
-            await task.value
-            try Task.checkCancellation()
-        }
-        guard isEnabled, configuration == AutoLearnSettings.reviewConfigurationID,
-            mode == AutoLearnSettings.aiReviewMode else { throw CancellationError() }
-        if defaults.bool(forKey: AutoLearnSettings.hasFailureKey) {
-            throw EnhancementError.customError(defaults.string(forKey: AutoLearnSettings.failureMessageKey)
-                ?? String(localized: "Auto-Learn is unavailable."))
-        }
-        if mode == .manual {
-            do {
-                return try await learnManualSuggestions(configuration: configuration)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                AutoLearnSettings.recordFailure(error, defaults: defaults)
-                throw error
-            }
-        }
-        return 0
-    }
-
-    private func learnManualSuggestions(configuration: String?) async throws -> Int {
-        guard let replacementStore else { throw EnhancementError.notConfigured }
-        try await updateSuggestions(settingsGeneration: suggestionSettingsGeneration)
-        let suggestions = try await reviewProposalStore.all()
-        try Task.checkCancellation()
-        guard isEnabled, AutoLearnSettings.aiReviewMode == .manual,
-            configuration == AutoLearnSettings.reviewConfigurationID else { throw CancellationError() }
-        let learnedCount = try await replacementStore.apply(suggestions)
-        if learnedCount > 0 {
-            await MainActor.run {
-                NotificationCenter.default.post(name: .wordReplacementsDidChange, object: nil)
-            }
-        }
-        for suggestion in suggestions {
-            try await reviewProposalStore.removeApprovedSuggestion(suggestion)
-        }
-        notifyReviewStateChanged()
-        return learnedCount
     }
 
     private func notifyReviewStateChanged() {
@@ -199,8 +139,7 @@ actor AutoLearnService {
     private func updateSuggestions(
         _ suggestions: [AutoLearnReviewDecision] = [],
         candidates: [AutoLearnReviewCandidate] = [],
-        settingsGeneration: UInt64,
-        reviewerSelection: AutoLearnSettings.ReviewerSelection? = AutoLearnSettings.reviewerSelection
+        settingsGeneration: UInt64
     ) async throws -> Int {
         guard let replacementStore else { return 0 }
         let counted = try await reviewProposalStore.countedSuggestions()
@@ -211,8 +150,8 @@ actor AutoLearnService {
         }
         return try await reviewProposalStore.update(
             decisions: suggestions, candidates: candidates,
-            minimumCorrections: reviewerSelection == nil ? localMinimumCorrections : 1,
-            eligibleDecisions: eligible, reviewerSelection: reviewerSelection)
+            minimumCorrections: localMinimumCorrections,
+            eligibleDecisions: eligible)
     }
 
     func applySuggestion(_ suggestion: AutoLearnSuggestion) async throws {
@@ -512,8 +451,7 @@ actor AutoLearnService {
         }
     }
 
-    private func schedulePendingReview(manuallyRequested: Bool = false) async {
-        guard manuallyRequested || reviewsAutomatically else { return }
+    private func schedulePendingReview() async {
         guard isPrepared, !isUpdatingSuggestionThreshold, reviewTask == nil,
             isEnabled, replacementStore != nil else { return }
         let count: Int
@@ -526,20 +464,20 @@ actor AutoLearnService {
             return
         }
         guard count > 0, !isUpdatingSuggestionThreshold, reviewTask == nil,
-            isEnabled, manuallyRequested || reviewsAutomatically else { return }
+            isEnabled else { return }
 
         reviewGeneration &+= 1
         let generation = reviewGeneration
         reviewTask = Task { [weak self] in
-            await self?.processPendingReview(generation: generation, manuallyRequested: manuallyRequested)
+            await self?.processPendingReview(generation: generation)
         }
         notifyReviewStateChanged()
     }
 
-    private func processPendingReview(generation: UInt64, manuallyRequested: Bool) async {
+    private func processPendingReview(generation: UInt64) async {
         while true {
             guard !Task.isCancelled, reviewGeneration == generation,
-                isEnabled, replacementStore != nil, manuallyRequested || reviewsAutomatically else {
+                isEnabled, replacementStore != nil else {
                 do {
                     try await releaseAllClaimsToQueue()
                 } catch {
@@ -551,10 +489,7 @@ actor AutoLearnService {
 
             let reviewID = UUID()
             do {
-                let reviewerSelection = AutoLearnSettings.reviewerSelection
-                let usesAI = reviewerSelection != nil
-                let configurationID = reviewerSelection?.configurationID
-                let candidates = try await pendingQueue.claimAllPending(usesAIReviewer: usesAI)
+                let candidates = try await pendingQueue.claimAllPending()
                 guard !candidates.isEmpty else {
                     finishReviewTask(generation: generation)
                     await schedulePendingReview()
@@ -562,27 +497,16 @@ actor AutoLearnService {
                 }
                 let candidateIDs = Set(candidates.map(\.candidateID))
                 claimedCandidateIDs.formUnion(candidateIDs)
-                guard manuallyRequested || reviewsAutomatically else { throw CancellationError() }
 
-                let suggestions: [AutoLearnReviewDecision]
-                if usesAI {
-                    suggestions = try await AutoLearnAIReviewer().review(candidates)
-                } else {
-                    suggestions = try await AutoLearnLocalReviewer().review(candidates, reviewID: reviewID)
-                }
+                let suggestions = try await AutoLearnLocalReviewer().review(candidates, reviewID: reviewID)
                 try Task.checkCancellation()
-                guard reviewGeneration == generation, isEnabled,
-                    configurationID == AutoLearnSettings.reviewConfigurationID,
-                    manuallyRequested || reviewsAutomatically else {
+                guard reviewGeneration == generation, isEnabled else {
                     throw CancellationError()
                 }
                 let queuedSuggestions = try await updateSuggestions(
-                    suggestions, candidates: candidates, settingsGeneration: suggestionSettingsGeneration,
-                    reviewerSelection: reviewerSelection)
+                    suggestions, candidates: candidates, settingsGeneration: suggestionSettingsGeneration)
                 try Task.checkCancellation()
-                guard reviewGeneration == generation, isEnabled,
-                    configurationID == AutoLearnSettings.reviewConfigurationID,
-                    manuallyRequested || reviewsAutomatically else {
+                guard reviewGeneration == generation, isEnabled else {
                     throw CancellationError()
                 }
                 try await pendingQueue.remove(candidateIDs)
@@ -592,11 +516,6 @@ actor AutoLearnService {
                 logger.notice("Auto Learn review completed reviewID=\(reviewID.uuidString, privacy: .public) suggestions=\(suggestions.count, privacy: .public) queuedSuggestions=\(queuedSuggestions, privacy: .public)")
 
                 await refreshSuggestionPanel()
-                if manuallyRequested {
-                    finishReviewTask(generation: generation)
-                    await schedulePendingReview()
-                    return
-                }
             } catch {
                 do {
                     try await releaseAllClaimsToQueue()
@@ -648,10 +567,6 @@ actor AutoLearnService {
 
     private func refreshSuggestionPanel() async {
         guard isPrepared else { return }
-        if AutoLearnSettings.usesAIReviewer, AutoLearnSettings.aiReviewMode == .manual {
-            await suggestionsDidChange([])
-            return
-        }
         do {
             let suggestions = try await reviewProposalStore.all()
             await suggestionsDidChange(isEnabled ? suggestions : [])

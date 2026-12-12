@@ -207,7 +207,7 @@ actor AutoLearnPendingQueue {
     }
 
     // Corrections arriving after this snapshot stay pending.
-    func claimAllPending(usesAIReviewer: Bool = false) throws -> [AutoLearnReviewCandidate] {
+    func claimAllPending() throws -> [AutoLearnReviewCandidate] {
         try loadIfNeeded()
         let snapshot = queuedCorrections
 
@@ -216,13 +216,8 @@ actor AutoLearnPendingQueue {
         for index in queuedCorrections.indices where queuedCorrections[index].reviewStatus == .pending {
             changed = true
             let candidate = queuedCorrections[index].reviewCandidate
-            if usesAIReviewer, !AutoLearnAIReviewer.canReview(candidate) {
-                // Keep incompatible records out of review even if archiving fails.
-                queuedCorrections[index].reviewStatus = .incompatible
-            } else {
-                queuedCorrections[index].reviewStatus = .reviewing
-                claimedCandidates.append(candidate)
-            }
+            queuedCorrections[index].reviewStatus = .reviewing
+            claimedCandidates.append(candidate)
         }
         if archiveIncompatibleCorrections() { changed = true }
         if changed {

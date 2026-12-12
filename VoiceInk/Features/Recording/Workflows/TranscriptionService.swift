@@ -7,10 +7,7 @@ struct TranscriptionRequestContext {
 
     static var currentDefaults: TranscriptionRequestContext {
         let language = UserDefaults.standard.string(forKey: "SelectedLanguage") ?? "auto"
-        return TranscriptionRequestContext(
-            language: language,
-            prompt: WhisperPrompt.resolvedPrompt(for: language)
-        )
+        return TranscriptionRequestContext(language: language, prompt: nil)
     }
 
     func withVocabulary(_ vocabulary: RecordingVocabulary) -> TranscriptionRequestContext {
@@ -20,24 +17,25 @@ struct TranscriptionRequestContext {
     }
 
     func scoped(to model: any TranscriptionModel) -> TranscriptionRequestContext {
-        guard model.provider == .whisper else {
-            return TranscriptionRequestContext(language: language, prompt: nil, vocabulary: vocabulary)
-        }
-
-        return self
+        TranscriptionRequestContext(language: language, prompt: nil, vocabulary: vocabulary)
     }
 }
 
-/// A protocol defining the interface for a transcription service.
-/// This allows for a unified way to handle both local and cloud-based transcription models.
+struct TranscriptionRuntimeConfiguration {
+    let model: any TranscriptionModel
+    let requestContext: TranscriptionRequestContext
+
+    static func current(
+        model: any TranscriptionModel = LocalHaasSettings.model
+    ) -> TranscriptionRuntimeConfiguration {
+        TranscriptionRuntimeConfiguration(
+            model: model,
+            requestContext: .currentDefaults
+        )
+    }
+}
+
 protocol TranscriptionService {
-    /// Transcribes the audio from a given file URL.
-    ///
-    /// - Parameters:
-    ///   - audioURL: The URL of the audio file to transcribe.
-    ///   - model: The `TranscriptionModel` to use for transcription. This provides context about the provider (local, OpenAI, etc.).
-    /// - Returns: The transcribed text as a `String`.
-    /// - Throws: An error if the transcription fails.
     func transcribe(audioURL: URL, model: any TranscriptionModel, context: TranscriptionRequestContext) async throws
         -> String
 }
