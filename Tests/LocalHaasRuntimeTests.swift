@@ -104,14 +104,14 @@ struct LocalHaasRuntimeTests {
             let audio = URL(fileURLWithPath: CommandLine.arguments[3])
             let runtime = LocalHaasRuntime(runtimeURL: runtimePath, modelsURL: models)
             try await runtime.prepare()
-            let service = OpenAICompatibleTranscriptionService(localRuntime: { runtime })
+            let service = LocalHaasTranscriptionService(localRuntime: { runtime })
             let text = try await service.transcribe(audioURL: audio, model: LocalHaasSettings.model,
                 context: TranscriptionRequestContext(language: "auto"), timeout: 120)
             precondition(text.contains("会議") && (text.contains("。") || text.contains("、")))
             print("PASS: first download + bundled recognition: \(text)")
             let restarted = LocalHaasRuntime(runtimeURL: runtimePath, modelsURL: models, session: offline)
             try await restarted.prepare()
-            let offlineService = OpenAICompatibleTranscriptionService(localRuntime: { restarted })
+            let offlineService = LocalHaasTranscriptionService(localRuntime: { restarted })
             let result = try await offlineService.transcribe(audioURL: audio, model: LocalHaasSettings.model,
                 context: TranscriptionRequestContext(language: "auto"), timeout: 120)
             precondition(result.contains("会議"))

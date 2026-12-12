@@ -7,7 +7,7 @@ LOCAL_CODESIGN_IDENTITY ?= Apple Development
 APP_OUTPUT_DIR ?= $(HOME)/Downloads
 RUN_APP_NAME ?= VoiceInk
 
-.PHONY: all clean whisper setup build local check healthcheck help dev run release release-setup personal-dmg package-dmg test test-offline test-python
+.PHONY: all clean whisper setup build local check healthcheck help dev run release-setup personal-dmg package-dmg test test-offline test-python
 
 # Default target
 all: check build
@@ -115,14 +115,6 @@ run:
 		fi; \
 	fi
 
-# Build a signed, notarized DMG and matching local Sparkle Appcast.
-release: whisper
-	@if [ -n "$(NOTES)" ]; then \
-		./scripts/release.sh --notes "$(NOTES)" $(RELEASE_ARGS); \
-	else \
-		./scripts/release.sh $(RELEASE_ARGS); \
-	fi
-
 # Store Apple's notarization credentials securely in Keychain.
 release-setup:
 	@./scripts/setup-release-notarization.sh
@@ -168,7 +160,6 @@ help:
 	@echo "    APP_OUTPUT_DIR=<directory> selects where the built app is copied"
 	@echo "  run                Launch the built VoiceInk app"
 	@echo "  dev                Build and run the app (for development)"
-	@echo "  release            Build DMG and Appcast using release-notes/<version>.html"
 	@echo "  release-setup      Store notarization credentials in Keychain"
 	@echo "  all                Run full build process (default)"
 	@echo "  test               Run offline Python and Swift test suites (alias for test-offline)"

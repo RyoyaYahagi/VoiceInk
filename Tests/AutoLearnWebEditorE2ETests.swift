@@ -232,7 +232,7 @@ final class Harness {
             guard let revision = FinalSnapshotDiffEngine.revision(from: snapshot) else {
                 return "no revision from baseline=\(snapshot.baselineFieldText.debugDescription) final=\(snapshot.finalFieldText.debugDescription)"
             }
-            let candidates = CorrectionDiffEngine.candidates(from: revision, usesAIReviewer: true)
+            let candidates = CorrectionDiffEngine.candidates(from: revision)
             guard candidates.contains(where: {
                 $0.originalText.contains(scenario.from) && $0.correctedText.contains(scenario.to)
             }) else {

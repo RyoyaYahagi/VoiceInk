@@ -1,22 +1,5 @@
 import Foundation
 
-// Standalone swiftc harnesses compile AutoLearnSettings and AutoLearnPendingQueue
-// without pulling in LLMkit or AIService.
-enum AIProvider: String {
-    case voiceInkRefine
-    var supportsEnhancement: Bool { true }
-    var defaultModel: String { "test" }
-}
-
-enum AutoLearnAIReviewer {
-    static func canReview(_ candidate: AutoLearnReviewCandidate) -> Bool {
-        guard candidate.originalText.count <= 1_024, candidate.correctedText.count <= 1_024,
-            let pair = CorrectionDiffEngine.replacementPair(from: .init(
-                original: candidate.originalText, corrected: candidate.correctedText)) else { return false }
-        return AutoLearnLocalReviewPolicy.fitsLimits(source: pair.source, destination: pair.destination)
-    }
-}
-
 @main
 struct AutoLearnStorageTests {
     static func require(_ condition: Bool, _ message: String) {
@@ -27,25 +10,6 @@ struct AutoLearnStorageTests {
     }
 
     static func main() async throws {
-        // Isolate from any reviewer provider configured in the host's UserDefaults.
-        let defaults = UserDefaults.standard
-        let previousProvider = defaults.object(forKey: AutoLearnSettings.reviewerProviderKey)
-        let previousModel = defaults.object(forKey: AutoLearnSettings.reviewerModelKey)
-        defaults.removeObject(forKey: AutoLearnSettings.reviewerProviderKey)
-        defaults.removeObject(forKey: AutoLearnSettings.reviewerModelKey)
-        defer {
-            if let previousProvider {
-                defaults.set(previousProvider, forKey: AutoLearnSettings.reviewerProviderKey)
-            } else {
-                defaults.removeObject(forKey: AutoLearnSettings.reviewerProviderKey)
-            }
-            if let previousModel {
-                defaults.set(previousModel, forKey: AutoLearnSettings.reviewerModelKey)
-            } else {
-                defaults.removeObject(forKey: AutoLearnSettings.reviewerModelKey)
-            }
-        }
-
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("voiceink-auto-learn-storage-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -99,19 +63,6 @@ struct AutoLearnStorageTests {
     }
 
     static func testPendingQueueBoundaryAndRepair(in root: URL) async throws {
-        let aiQueueURL = root.appendingPathComponent("ai-incompatible-queue.json")
-        let aiArchiveURL = root.appendingPathComponent("ai-incompatible-archive.json")
-        let aiQueue = AutoLearnPendingQueue(fileURL: aiQueueURL, archiveFileURL: aiArchiveURL)
-        let oversized = String(repeating: "a", count: 1_050)
-        _ = try await aiQueue.enqueue([
-            DetectedCorrectionCandidate(originalText: oversized, correctedText: "GitHub")
-        ])
-        let aiClaimed = try await aiQueue.claimAllPending(usesAIReviewer: true)
-        require(aiClaimed.isEmpty, "oversized candidate must not be claimed for AI review")
-        require(try await aiQueue.outstandingCount() == 0, "incompatible candidate must leave queue once archived")
-        require(FileManager.default.fileExists(atPath: aiArchiveURL.path),
-            "incompatible candidate must be persisted to archive")
-
         // Mixed array: one valid entry alongside one malformed entry must not strand the queue.
         let mixedURL = root.appendingPathComponent("mixed-queue.json")
         let validID = UUID().uuidString
@@ -132,7 +83,7 @@ struct AutoLearnStorageTests {
         try await corruptQueue.repairDamagedData()
         require(try await !corruptQueue.dataHealth().needsRepair, "repaired queue must be healthy")
         require(try await corruptQueue.pendingCount() == 0, "repaired queue must load as empty")
-        print("PASS AutoLearnPendingQueue incompatible archiving, partial-record tolerance and repair")
+        print("PASS AutoLearnPendingQueue partial-record tolerance and repair")
     }
 
     static func testProposalStorePersistenceAndDismissal(in root: URL) async throws {
@@ -151,7 +102,7 @@ struct AutoLearnStorageTests {
             incorrectTextToReplace: "ギットハブ", correctedVocabularyTerm: "GitHub")
         let added1 = try await store.update(
             decisions: [dec1], candidates: [cand1], minimumCorrections: 2,
-            eligibleDecisions: [dec1], reviewerSelection: nil)
+            eligibleDecisions: [dec1])
         require(added1 == 0, "first observation below threshold must not surface suggestion")
         require(try await store.all().isEmpty, "suggestion must stay hidden before minimumCorrections")
         require(try await store.countedSuggestions().count == 1, "first observation must still be counted")
@@ -164,7 +115,7 @@ struct AutoLearnStorageTests {
             incorrectTextToReplace: "ギットハブ", correctedVocabularyTerm: "GitHub")
         _ = try await store.update(
             decisions: [duplicateDec], candidates: [duplicateCand], minimumCorrections: 2,
-            eligibleDecisions: [duplicateDec], reviewerSelection: nil)
+            eligibleDecisions: [duplicateDec])
         require(try await store.all().isEmpty, "same observationID must not increment count twice")
 
         let cand2 = AutoLearnReviewCandidate(
@@ -174,7 +125,7 @@ struct AutoLearnStorageTests {
             incorrectTextToReplace: "ギットハブ", correctedVocabularyTerm: "GitHub")
         let added2 = try await store.update(
             decisions: [dec2], candidates: [cand2], minimumCorrections: 2,
-            eligibleDecisions: [dec2], reviewerSelection: nil)
+            eligibleDecisions: [dec2])
         require(added2 == 1, "second distinct observation must promote suggestion")
 
         let reopened = AutoLearnReviewProposalStore(fileURL: storeURL, dismissedPairsFileURL: dismissedURL)
@@ -193,7 +144,7 @@ struct AutoLearnStorageTests {
             incorrectTextToReplace: "ギットハブ", correctedVocabularyTerm: "GitHub")
         _ = try await afterDismiss.update(
             decisions: [dec3], candidates: [cand3], minimumCorrections: 1,
-            eligibleDecisions: [dec3], reviewerSelection: nil)
+            eligibleDecisions: [dec3])
         require(try await afterDismiss.all().isEmpty, "dismissed pair must stay suppressed after reopen")
 
         // Verify approval removal separately on a fresh pair.
@@ -204,7 +155,7 @@ struct AutoLearnStorageTests {
             incorrectTextToReplace: "ボイスインク", correctedVocabularyTerm: "VoiceInk")
         _ = try await afterDismiss.update(
             decisions: [approveDec], candidates: [approveCand], minimumCorrections: 1,
-            eligibleDecisions: [approveDec], reviewerSelection: nil)
+            eligibleDecisions: [approveDec])
         let pendingApproval = try await afterDismiss.all()
         require(pendingApproval.count == 1, "new pair must surface at threshold 1")
         try await afterDismiss.removeApprovedSuggestion(pendingApproval[0])
