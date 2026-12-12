@@ -166,6 +166,19 @@ def build(root, checkouts, whisper, cache, output, app, extra_sources=None):
         for record in records:
             text += ['## '+record['name'], '出所: '+record['source'], 'リビジョン: `'+record['revision']+'`',
                      '原文: '+', '.join('`Licenses/'+p+'`' for p in record['notices'])+'\n']
+        runtime_notices = sorted(
+            str(p.relative_to(licenses))
+            for p in (licenses / 'local-haas-runtime').iterdir()
+            if p.is_file()
+        )
+        text += [
+            '## local-haas-runtime（HaaS-ja / Horizon 実行環境およびモデル告知）',
+            'HaaS-ja 原モデル: Third Intelligence (https://huggingface.co/third-intelligence/Haas-ja-v1.0, Apache-2.0) / '
+            'GGUF量子化版: sakasegawa (https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF, Apache-2.0)',
+            'Horizon: Horizon Labs (https://huggingface.co/Horizon-Labs/punctuation-restoration-small, Apache-2.0; '
+            '基盤モデル mmBERT-small, MIT)',
+            '原文: '+', '.join('`Licenses/'+p+'`' for p in runtime_notices)+'\n',
+        ]
         (output / '第三者ソフトウェアの告知.md').write_text('\n\n'.join(text)+'\n')
         (output / 'ソースの利用方法.md').write_text(instructions)
         hashes = {str(p.relative_to(output)): sha256(p) for p in output.rglob('*') if p.is_file() and p.name != 'SHA256SUMS'}

@@ -26,10 +26,20 @@ struct LocalHaasSetupCard: View {
             if let message = runtime.errorMessage {
                 Text(message).font(.caption).foregroundStyle(.red)
             }
-            HStack {
-                Link("HaaSモデルの配布元", destination: URL(string: "https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF")!)
-                Link("Horizonモデルの配布元", destination: URL(string: "https://huggingface.co/Horizon-Labs/punctuation-restoration-small")!)
-            }.font(.caption)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("HaaS-ja (Apache-2.0):")
+                    Link("Third Intelligence", destination: URL(string: "https://huggingface.co/third-intelligence/Haas-ja-v1.0")!)
+                    Text("/")
+                    Link("GGUF (sakasegawa)", destination: URL(string: "https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF")!)
+                }
+                HStack(spacing: 6) {
+                    Text("Horizon (Apache-2.0 / mmBERT-small MIT):")
+                    Link("Horizon Labs", destination: URL(string: "https://huggingface.co/Horizon-Labs/punctuation-restoration-small")!)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .padding(16)
         .background(AppMaterialCardBackground(cornerRadius: 12))
