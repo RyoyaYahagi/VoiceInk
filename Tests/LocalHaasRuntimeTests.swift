@@ -106,14 +106,14 @@ struct LocalHaasRuntimeTests {
             try await runtime.prepare()
             let service = LocalHaasTranscriptionService(localRuntime: { runtime })
             let text = try await service.transcribe(audioURL: audio, model: LocalHaasSettings.model,
-                context: TranscriptionRequestContext(language: "auto"), timeout: 120)
+                context: TranscriptionRequestContext(language: "auto", prompt: nil), timeout: 120)
             precondition(text.contains("会議") && (text.contains("。") || text.contains("、")))
             print("PASS: first download + bundled recognition: \(text)")
             let restarted = LocalHaasRuntime(runtimeURL: runtimePath, modelsURL: models, session: offline)
             try await restarted.prepare()
             let offlineService = LocalHaasTranscriptionService(localRuntime: { restarted })
             let result = try await offlineService.transcribe(audioURL: audio, model: LocalHaasSettings.model,
-                context: TranscriptionRequestContext(language: "auto"), timeout: 120)
+                context: TranscriptionRequestContext(language: "auto", prompt: nil), timeout: 120)
             precondition(result.contains("会議"))
             print("PASS: fresh runtime restarts offline without a download: \(result)")
         }
