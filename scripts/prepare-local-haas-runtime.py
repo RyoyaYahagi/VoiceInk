@@ -91,6 +91,10 @@ def prepare(destination, cache):
         (notices / 'SOURCES.txt').write_text(
             'speech.cpp v0.10.0: https://github.com/nyosegawa/speech.cpp/tree/v0.10.0\n'
             'CPython standalone 20261110: https://github.com/astral-sh/python-build-standalone/releases/tag/20261110\n'
+            'Haas-ja-v1.0 (Third Intelligence, Apache-2.0): https://huggingface.co/third-intelligence/Haas-ja-v1.0\n'
+            'Haas-ja-v1.0-GGUF (sakasegawa, Apache-2.0): https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF\n'
+            'punctuation-restoration-small (Horizon Labs, Apache-2.0; base mmBERT-small, MIT): '
+            'https://huggingface.co/Horizon-Labs/punctuation-restoration-small\n'
             'Python and wheel notices are also retained within python/ and each *.dist-info/licenses directory.\n')
         (stage / 'runtime.json').write_text(json.dumps({'version': 1, 'architecture': 'arm64',
             'fingerprint': fingerprint, 'assets': ASSETS}, indent=2))

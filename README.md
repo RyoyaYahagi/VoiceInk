@@ -322,10 +322,11 @@ GPL本文とソースのリンクを置くだけで、すべての依存物の�
 
 ### モデルと外部プログラム
 
-- [HaaS-jaのGGUF版](https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF)と
-  [Horizon](https://huggingface.co/Horizon-Labs/punctuation-restoration-small)は、公開元でApache-2.0と表記されている。
+- [Third Intelligence](https://huggingface.co/third-intelligence/Haas-ja-v1.0)のHaaS-ja-v1.0（[sakasegawaによるGGUF版](https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF)）と
+  [Horizon Labsのpunctuation-restoration-small](https://huggingface.co/Horizon-Labs/punctuation-restoration-small)（基盤モデル: [mmBERT-small](https://huggingface.co/jhu-clsp/mmBERT-small)、MIT）は、公開元でApache-2.0と表記されている。
 - モデルや外部プログラムを同梱・再配布する場合は、それぞれのライセンス本文、著作権表示、
-  同梱されている告知文書などを確認して保持する。Horizonには、基盤モデル由来の告知文書もある。
+  同梱されている告知文書などを確認して保持する。HaaS-jaのApache-2.0原文・Third Intelligenceへの帰属表記と、
+  HorizonのApache-2.0原文および基盤モデルmmBERT-small（MIT）由来の告知文書は `runtime/local-haas/licenses/` に収録している。
 - このMac版にはHaaS/Horizonの実行環境を同梱し、モデルの重みは初回に取得する。
   ただし、音声の有無を判定するSilero VAD v5.1.2のモデルは以前から同梱しており、
   MITライセンスの原文と著作権表示を配布物に保持する。
@@ -344,7 +345,7 @@ Apache-2.0の再配布条件は[Apache公式のライセンス本文](https://ww
 - Swiftのサブモジュールと、ロック済みのRust依存ソース
 - リビジョンと同梱モデルのハッシュを記録した一覧、再ビルドの案内、各ファイルのチェックサム
 
-HaaS/Horizonの重みは含めず、実行環境とHorizonの告知原文を保持する。
+HaaS/Horizonの重みは含めず、実行環境とHaaS-ja・Horizonのライセンスおよび帰属・告知原文（`runtime/local-haas/licenses/`）を保持する。
 同梱Python・依存パッケージの告知文書は実行環境内にも保持し、Silero VADのライセンスを別途収録する。
 Appleの公証はライセンス条件を満たしたことを保証するものではない。
 将来の依存物・モデルの追加や差し替え時には、その版の条件と告知文書を再確認する。
@@ -370,6 +371,9 @@ Appleの公証はライセンス条件を満たしたことを保証するもの
 
 ### 主な技術
 
+- [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0)（Third Intelligence、Apache-2.0）および[GGUF量子化版](https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF)（sakasegawa、Apache-2.0）: ローカルの日本語音声認識モデル
+- [punctuation-restoration-small](https://huggingface.co/Horizon-Labs/punctuation-restoration-small)（Horizon Labs、Apache-2.0。基盤モデル [mmBERT-small](https://huggingface.co/jhu-clsp/mmBERT-small)、MIT）: ローカルの句読点補完モデル
+- [speech.cpp](https://github.com/nyosegawa/speech.cpp)（Sakasegawa、MIT）: HaaS-ja GGUFモデルのローカル推論に利用
 - [whisper.cpp](https://github.com/ggerganov/whisper.cpp): OpenAIのWhisperモデルを高速に実行するための実装
 - [FluidAudio](https://github.com/FluidInference/FluidAudio): Parakeetモデルなどの実行に利用
 - [TranscribeCpp for Swift](https://github.com/Beingpax/Transcribe-cpp-swift): ローカルのGGUF音声認識モデルを扱う[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)のSwift向け配布
