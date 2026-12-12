@@ -23,6 +23,7 @@ AUTO_LEARN_STORAGE_SOURCES=(
 LOCAL_HAAS_SOURCES=(
     "$ROOT/VoiceInk/Features/ModelLibrary/Models/TranscriptionModel.swift"
     "$ROOT/VoiceInk/Features/ModelLibrary/Models/LanguageDictionary.swift"
+    "$ROOT/VoiceInk/Features/Dictionary/Workflows/RecordingVocabulary.swift"
     "$ROOT/VoiceInk/Features/Recording/Workflows/TranscriptionService.swift"
     "$ROOT/VoiceInk/App/Configuration/LocalHaasSettings.swift"
     "$ROOT/VoiceInk/App/Configuration/LocalHaasModelStore.swift"
