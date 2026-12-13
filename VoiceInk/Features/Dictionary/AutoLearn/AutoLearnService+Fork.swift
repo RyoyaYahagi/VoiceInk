@@ -56,6 +56,7 @@ extension AutoLearnService {
             }
             guard lifecycleGeneration == generation, !Task.isCancelled, AutoLearnSettings.isEnabled,
                 UserDefaults.standard.object(forKey: "VoiceInkManualCorrectionHint") as? Bool ?? true,
+                captureFailureNoticeGate.shouldNotify(reason: reason, appID: app.appID, health: health),
                 let modelContainer
             else { return nil }
             await MainActor.run {

@@ -8,6 +8,7 @@ final class RecordingSpeechGate: @unchecked Sendable {
 
     private static let frameSampleCount = 512
     private static let frameByteCount = frameSampleCount * MemoryLayout<Int16>.size
+    private static let frameDurationSeconds = Double(frameSampleCount) / 16_000.0
     private static let pendingCompactionThreshold = frameByteCount * 16
 
     // Tuned against 16 kHz speech/noise fixtures so quiet speech (0.1x) passes while steady low-level noise and single-sample clicks are rejected.
@@ -26,26 +27,48 @@ final class RecordingSpeechGate: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.voiceink.speechGate", qos: .userInitiated)
     private let output: (Data) -> Void
+    private let silenceTimeoutFrames: Int
+    private let onSilenceTimeout: (@Sendable (Bool) -> Void)?
     private var pending = Data()
     private var pendingOffset = 0
     private var sampleBuffer = [Float](repeating: 0, count: RecordingSpeechGate.frameSampleCount)
     private var preRoll: [Data] = []
     private var noiseFloor: Float = RecordingSpeechGate.initialNoiseFloor
     private var consecutiveSpeechFrames = 0
+    private var consecutiveSilentFrames = 0
     private var hangoverFrames = 0
     private var hasSpeech = false
+    private var didTriggerSilenceTimeout = false
     private var closed = false
 
     static func preload() {}
 
     static func shutdown() async {}
 
-    static func create(output: @escaping (Data) -> Void) async throws -> RecordingSpeechGate {
-        RecordingSpeechGate(output: output)
+    static func create(
+        output: @escaping (Data) -> Void,
+        silenceTimeoutDuration: TimeInterval? = nil,
+        onSilenceTimeout: (@Sendable (Bool) -> Void)? = nil
+    ) async throws -> RecordingSpeechGate {
+        RecordingSpeechGate(
+            output: output,
+            silenceTimeoutDuration: silenceTimeoutDuration,
+            onSilenceTimeout: onSilenceTimeout
+        )
     }
 
-    private init(output: @escaping (Data) -> Void) {
+    private init(
+        output: @escaping (Data) -> Void,
+        silenceTimeoutDuration: TimeInterval?,
+        onSilenceTimeout: (@Sendable (Bool) -> Void)?
+    ) {
         self.output = output
+        if let duration = silenceTimeoutDuration, duration > 0 {
+            self.silenceTimeoutFrames = max(1, Int((duration / Self.frameDurationSeconds).rounded(.up)))
+        } else {
+            self.silenceTimeoutFrames = 0
+        }
+        self.onSilenceTimeout = onSilenceTimeout
     }
 
     func receive(_ data: Data) {
@@ -163,6 +186,21 @@ final class RecordingSpeechGate: @unchecked Sendable {
         if consecutiveSpeechFrames >= Self.requiredConsecutiveSpeechFrames {
             hasSpeech = true
             hangoverFrames = Self.hangoverFrameCount
+        }
+
+        if isSpeech || hangoverFrames > 0 {
+            consecutiveSilentFrames = 0
+        } else if silenceTimeoutFrames > 0, !didTriggerSilenceTimeout {
+            consecutiveSilentFrames += 1
+            if consecutiveSilentFrames >= silenceTimeoutFrames {
+                didTriggerSilenceTimeout = true
+                let detectedSpeech = hasSpeech
+                if let onSilenceTimeout {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        onSilenceTimeout(detectedSpeech)
+                    }
+                }
+            }
         }
 
         if hangoverFrames > 0 {

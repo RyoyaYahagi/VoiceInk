@@ -63,3 +63,27 @@ enum AutoLearnAppHealthStatus: Equatable {
     /// when the app's version differs between the last success and failure.
     case stoppedWorking(failures: Int, previousVersion: String?, currentVersion: String?)
 }
+
+/// Prevents the "cannot auto-learn in this field" warning banner from repeating on every paste
+/// in the same unsupported app, while still allowing a one-time notice if a working app stops working.
+struct AutoLearnCaptureFailureNoticeGate: Equatable, Sendable {
+    private var notifiedKeys: Set<String> = []
+
+    mutating func shouldNotify(
+        reason: String,
+        appID: String,
+        health: AutoLearnAppHealthStatus
+    ) -> Bool {
+        guard AutoLearnAppHealthRecord.healthReasons.contains(reason) else {
+            return false
+        }
+        let isStoppedWorking: Bool
+        if case .stoppedWorking = health {
+            isStoppedWorking = true
+        } else {
+            isStoppedWorking = false
+        }
+        let key = "\(appID)|\(isStoppedWorking ? "stopped" : "unsupported")"
+        return notifiedKeys.insert(key).inserted
+    }
+}

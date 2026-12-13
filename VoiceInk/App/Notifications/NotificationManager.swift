@@ -1,6 +1,16 @@
 import AppKit
 import SwiftUI
 
+/// Borderless non-activating panel that still accepts button clicks while another app is active.
+private final class NotificationPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 final class NotificationManager {
     static let shared = NotificationManager()
@@ -45,26 +55,32 @@ final class NotificationManager {
             onTap: onTap,
             actionButton: actionButton
         )
-        let hostingController = NSHostingController(rootView: notificationView)
-        let size = hostingController.view.fittingSize
+        let hostingView = FirstMouseHostingView(rootView: notificationView)
+        let size = hostingView.fittingSize
 
-        let panel = NSPanel(
+        let panel = NotificationPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
-        panel.contentView = hostingController.view
+        panel.contentView = hostingView
         panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isOpaque = false
+        panel.isReleasedWhenClosed = false
         panel.level = NSWindow.Level.mainMenu
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.backgroundColor = NSColor.clear
         panel.hasShadow = false
         panel.isMovableByWindowBackground = false
 
         positionWindow(panel)
         panel.alphaValue = 0
-        panel.makeKeyAndOrderFront(nil as Any?)
+        // Keep the user's typing focus in the active app while letting buttons receive first-mouse clicks.
+        panel.orderFrontRegardless()
 
         self.notificationWindow = panel
 

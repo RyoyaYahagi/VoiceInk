@@ -73,6 +73,109 @@ struct RecordingSpeechGateTests {
         precondition(!canceledHasSpeech)
         precondition(output.bytes == 0)
         print("PASS canceled gate sends nothing")
+        // Silence auto-stop regression tests
+        final class TimeoutBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var events: [Bool] = []
+            func record(_ hadSpeech: Bool) { lock.lock(); events.append(hadSpeech); lock.unlock() }
+            var snapshot: [Bool] { lock.lock(); defer { lock.unlock() }; return events }
+        }
+
+        // 1) Continuous silence triggers timeout exactly once with hadSpeech == false.
+        let silentEvents = TimeoutBox()
+        let silentGate = try await RecordingSpeechGate.create(
+            output: { _ in },
+            silenceTimeoutDuration: 0.5,
+            onSilenceTimeout: { silentEvents.record($0) }
+        )
+        silentGate.receive(Data(count: 32_000 * 2))
+        let silentHasSpeech = try await silentGate.finish()
+        try await Task.sleep(for: .milliseconds(50))
+        precondition(!silentHasSpeech, "pure silence should not detect speech")
+        precondition(silentEvents.snapshot == [false], "continuous silence must fire timeout once with hadSpeech=false, got \(silentEvents.snapshot)")
+        print("PASS silence timeout fires once on continuous silence")
+
+        // 2) Speech resets silence counter; short pause does not fire; prolonged trailing silence fires with hadSpeech == true.
+        let trailingEvents = TimeoutBox()
+        let trailingGate = try await RecordingSpeechGate.create(
+            output: { _ in },
+            silenceTimeoutDuration: 1.0,
+            onSilenceTimeout: { trailingEvents.record($0) }
+        )
+        let shortPause = Data(count: 32_000 / 2)
+        trailingGate.receive(shortPause + speech + shortPause + speech)
+        try await Task.sleep(for: .milliseconds(50))
+        precondition(trailingEvents.snapshot.isEmpty, "short pauses must not trigger silence timeout")
+        trailingGate.receive(Data(count: 32_000 * 2))
+        let trailingHasSpeech = try await trailingGate.finish()
+        try await Task.sleep(for: .milliseconds(50))
+        precondition(trailingHasSpeech, "speech followed by silence must keep hasSpeech=true")
+        precondition(trailingEvents.snapshot == [true], "prolonged trailing silence must fire once with hadSpeech=true, got \(trailingEvents.snapshot)")
+        print("PASS speech resets silence counter and prolonged trailing silence fires once")
+
+        // 3) Policy tests: normal short dictations are untouched; long or unattended recordings are guarded.
+        precondition(
+            RecordingGuardPolicy.decidePostStopAction(
+                durationSeconds: 12,
+                hadSpeech: true,
+                autoStopReason: nil,
+                confirmThreshold: 180
+            ) == .transcribeNormally,
+            "short manual recording must transcribe normally"
+        )
+        precondition(
+            RecordingGuardPolicy.decidePostStopAction(
+                durationSeconds: 240,
+                hadSpeech: true,
+                autoStopReason: nil,
+                confirmThreshold: 180
+            ) == .confirmLongRecording(durationSeconds: 240),
+            "long manual recording must prompt for discard or chunked transcription"
+        )
+        precondition(
+            RecordingGuardPolicy.decidePostStopAction(
+                durationSeconds: 180,
+                hadSpeech: false,
+                autoStopReason: .silenceTimeout,
+                confirmThreshold: 180
+            ) == .discardSilently(notice: RecordingAutoStopReason.silenceTimeout.noticeTitle),
+            "silent auto-stop must discard silently"
+        )
+        precondition(
+            RecordingGuardPolicy.decidePostStopAction(
+                durationSeconds: 45,
+                hadSpeech: true,
+                autoStopReason: .systemSleepOrLock,
+                confirmThreshold: 180
+            ) == .saveCanceledWithoutPaste(notice: "\(RecordingAutoStopReason.systemSleepOrLock.noticeTitle) 履歴から再文字起こしできます。"),
+            "unattended sleep/lock auto-stop with speech must not auto-paste"
+        )
+        precondition(
+            RecordingGuardPolicy.decidePostStopAction(
+                durationSeconds: 600,
+                hadSpeech: true,
+                autoStopReason: .maxDurationReached,
+                confirmThreshold: 180
+            ) == .confirmLongRecording(durationSeconds: 600),
+            "max-duration auto-stop with speech must prompt for discard or chunked transcription"
+        )
+        precondition(
+            RecordingGuardPolicy.decidePostStopAction(
+                durationSeconds: 400,
+                hadSpeech: true,
+                autoStopReason: nil,
+                confirmThreshold: 0
+            ) == .transcribeNormally,
+            "disabled confirmation threshold must transcribe normally"
+        )
+        let tempWav = FileManager.default.temporaryDirectory.appendingPathComponent("guard-policy-\(UUID().uuidString).wav")
+        try Data(count: 44 + 32_000 * 10).write(to: tempWav)
+        defer { try? FileManager.default.removeItem(at: tempWav) }
+        let estimated = RecordingGuardPolicy.estimatedWavDurationSeconds(at: tempWav, fallbackElapsed: 1)
+        precondition(abs(estimated - 10.0) < 0.01, "WAV duration estimate should be 10.0s, got \(estimated)")
+        precondition(RecordingGuardPolicy.formatDurationJapanese(195) == "3分15秒", "Japanese duration format mismatch")
+        print("PASS recording guard policy and WAV duration estimator")
+
         // Drain background VAD preload before `@main` exits and triggers ggml C++ static destructors.
         await RecordingSpeechGate.shutdown()
     }

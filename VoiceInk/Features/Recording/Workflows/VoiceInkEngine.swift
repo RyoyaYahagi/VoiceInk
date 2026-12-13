@@ -19,6 +19,10 @@ class VoiceInkEngine: NSObject, ObservableObject {
     var currentSession: TranscriptionSession?
     var activeRecordingStartID: UUID?
     var recordingSpeechGate: RecordingSpeechGate?
+    var recordingGuardTask: Task<Void, Never>?
+    var recordingStartedAt: Date?
+    var recordingSleepObserver: NSObjectProtocol?
+    var recordingScreenLockObserver: NSObjectProtocol?
     private var activePipelineTask: Task<Void, Never>?
     private var activePipelineTranscriptionID: UUID?
     private var canceledPipelineTranscriptionIDs = Set<UUID>()
@@ -82,6 +86,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
             let transcription = audioURL.map {
                 makeRecordingTranscription(for: $0, text: "", duration: 0, transcriptionStatus: .pending)
             }
+            let startedAt = recordingStartedAt
+            cancelRecordingGuards()
             activeRecordingStartID = nil
             partialTranscript = ""
             transcriptionProgress = nil
@@ -105,6 +111,13 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
             if let audioURL, let transcription {
                 if !shouldCancelRecording {
+                    let estimatedDuration = RecordingGuardPolicy.estimatedWavDurationSeconds(
+                        at: audioURL,
+                        fallbackElapsed: startedAt.map { Date().timeIntervalSince($0) } ?? 0
+                    )
+                    guard await confirmLongRecordingIfNeeded(at: audioURL, durationSeconds: estimatedDuration) else {
+                        return
+                    }
                     modelContext.insert(transcription)
                     do {
                         try modelContext.save()
@@ -184,6 +197,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
                             }
 
                             self.recordingState = .recording
+                            self.startRecordingGuards(for: startID)
                             // Overlap cold worker boot (Python + HaaS + Horizon + warmup) with user speech.
                             LocalHaasRuntime.shared.prewarmIfReady()
 
@@ -235,7 +249,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         response(true)
     }
 
-    private func currentTranscriptionConfiguration() -> TranscriptionRuntimeConfiguration? {
+    func currentTranscriptionConfiguration() -> TranscriptionRuntimeConfiguration? {
         guard let model = transcriptionModelManager.currentTranscriptionModel else {
             return nil
         }
@@ -295,7 +309,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         await recorderUIManager?.dismissRecorderPanel()
     }
 
-    private func runPipeline(
+    func runPipeline(
         on transcription: Transcription,
         audioURL: URL,
         transcriptionConfiguration: TranscriptionRuntimeConfiguration?,
@@ -456,7 +470,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         await saveCanceledRecording(transcription)
     }
 
-    private func saveCanceledRecording(_ transcription: Transcription) async {
+    func saveCanceledRecording(_ transcription: Transcription) async {
         guard let audioFileURL = transcription.audioFileURL,
             let audioURL = URL(string: audioFileURL),
             FileManager.default.fileExists(atPath: audioURL.path)
@@ -475,7 +489,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         }
     }
 
-    private func makeRecordingTranscription(
+    func makeRecordingTranscription(
         for audioURL: URL,
         text: String,
         duration: TimeInterval,
@@ -504,6 +518,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
     }
 
     func cancelCurrentSession() {
+        cancelRecordingGuards()
         cancelRecordingSpeechGate()
         currentSession?.cancel()
         currentSession = nil
@@ -511,6 +526,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
     func cleanupResources() async {
         recorder.onAudioChunk = nil
+        cancelRecordingGuards()
         cancelRecordingSpeechGate()
         logger.notice("cleanupResources: releasing model resources")
         activeRecordingStartID = nil

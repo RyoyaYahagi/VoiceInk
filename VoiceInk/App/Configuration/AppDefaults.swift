@@ -17,6 +17,7 @@ enum AppDefaults {
     static func registerDefaults() {
         AutoLearnSettings.registerDefaults()
         LocalHaasSettings.registerDefaults()
+        RecordingGuardSettings.registerDefaults()
         UserDefaults.standard.register(defaults: [
             // Onboarding & General
             OnboardingSettings.completedV2Key: false,

@@ -12,6 +12,7 @@ TEMP="$(mktemp -d "${TMPDIR:-/tmp}/voiceink-speech-gate.XXXXXX")"
 trap 'rm -rf "$TEMP"' EXIT
 swiftc -parse-as-library -O \
     "$ROOT/VoiceInk/Features/Recording/Streaming/RecordingSpeechGate.swift" \
+    "$ROOT/VoiceInk/Features/Recording/Streaming/RecordingGuardPolicy.swift" \
     "$ROOT/Tests/RecordingSpeechGateTests.swift" \
     -o "$TEMP/gate-tests"
 "$TEMP/gate-tests" "$SPEECH_WAV"
