@@ -235,7 +235,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
             return nil
         }
         let language = UserDefaults.standard.string(forKey: "SelectedLanguage") ?? "ja"
-        return TranscriptionRuntimeConfiguration(model: model, language: language)
+        return TranscriptionRuntimeConfiguration(model: model, requestContext: TranscriptionRequestContext(language: language, prompt: nil))
     }
 
     @MainActor

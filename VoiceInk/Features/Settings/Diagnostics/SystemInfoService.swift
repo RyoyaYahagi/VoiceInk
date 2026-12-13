@@ -27,7 +27,7 @@ final class SystemInfoService {
             Architecture: \(getArchitecture())
 
             TRANSCRIPTION MODEL:
-            Model: \(LocalHaasSettings.displayName)
+            Model: \(LocalHaasSettings.model.displayName)
             Language: \(UserDefaults.standard.string(forKey: "SelectedLanguage") ?? "ja")
 
             AUDIO SETTINGS:

@@ -24,7 +24,7 @@ class TranscriptionPipeline {
         audioURL: URL,
         transcriptionConfiguration: TranscriptionRuntimeConfiguration,
         session: TranscriptionSession?,
-        vocabulary: CustomVocabulary,
+        vocabulary: RecordingVocabulary,
         sendAfterPaste: Bool = false,
         onStateChange: @escaping (RecordingState) -> Void,
         onProgress: (@Sendable (TranscriptionProgress) -> Void)? = nil,
@@ -73,7 +73,7 @@ class TranscriptionPipeline {
                 onProgress: onProgress,
                 shouldCancel: shouldCancel
             )
-            var text = TranscriptionOutputFilter.filter(result.text, language: transcriptionConfiguration.language)
+            var text = TranscriptionOutputFilter.filter(result.text, language: transcriptionConfiguration.requestContext.language)
             let transcriptionDuration = Date().timeIntervalSince(transcriptionStart)
 
             if shouldCancel() {
@@ -104,7 +104,7 @@ class TranscriptionPipeline {
             finalText = cleanedText
             transcription.transcriptionStatus = TranscriptionStatus.completed.rawValue
         } catch let LocalHaasError.partialTranscriptionFailed(partialText, _, _, _) {
-            let filtered = TranscriptionOutputFilter.filter(partialText, language: transcriptionConfiguration.language)
+            let filtered = TranscriptionOutputFilter.filter(partialText, language: transcriptionConfiguration.requestContext.language)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let replaced = WordReplacementService.shared.applyReplacements(to: filtered, using: modelContext)
                 .trimmingCharacters(in: .whitespacesAndNewlines)

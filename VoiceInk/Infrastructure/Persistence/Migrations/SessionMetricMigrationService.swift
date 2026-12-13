@@ -144,7 +144,6 @@ final class SessionMetricMigrationService {
         let speedFactor = transcriptionDuration.flatMap { duration in
             audioDuration > 0 ? audioDuration / duration : nil
         }
-        let enhancementTokenEstimate = EnhancementTokenEstimate.estimate(from: transcription)
 
         return SessionMetric(
             transcriptionId: transcription.id,
@@ -158,7 +157,7 @@ final class SessionMetricMigrationService {
             modeName: transcription.modeName,
             aiEnhancementModelName: transcription.aiEnhancementModelName,
             enhancementDuration: enhancementDuration,
-            enhancementEstimatedTokenCount: enhancementTokenEstimate?.tokenCount
+            enhancementEstimatedTokenCount: nil
         )
     }
 
@@ -179,17 +178,7 @@ final class SessionMetricMigrationService {
         to metric: SessionMetric,
         from transcription: Transcription
     ) -> Bool {
-        guard let estimate = EnhancementTokenEstimate.estimate(from: transcription) else {
-            return false
-        }
-
-        var didUpdate = false
-        if metric.enhancementEstimatedTokenCount != estimate.tokenCount {
-            metric.enhancementEstimatedTokenCount = estimate.tokenCount
-            didUpdate = true
-        }
-
-        return didUpdate
+        false
     }
 
     nonisolated private static func hasEnhancementModel(_ modelName: String?) -> Bool {

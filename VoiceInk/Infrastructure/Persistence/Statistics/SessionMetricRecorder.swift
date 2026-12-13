@@ -37,7 +37,6 @@ enum SessionMetricRecorder {
         }
 
         let enhancementDuration = transcription.enhancementDuration.flatMap { $0 > 0 ? $0 : nil }
-        let enhancementTokenEstimate = EnhancementTokenEstimate.estimate(from: transcription)
 
         let metric = SessionMetric(
             transcriptionId: transcription.id,
@@ -51,7 +50,7 @@ enum SessionMetricRecorder {
             modeName: transcription.modeName,
             aiEnhancementModelName: transcription.aiEnhancementModelName,
             enhancementDuration: enhancementDuration,
-            enhancementEstimatedTokenCount: enhancementTokenEstimate?.tokenCount
+            enhancementEstimatedTokenCount: nil
         )
 
         modelContext.insert(metric)
