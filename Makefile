@@ -37,7 +37,7 @@ build: setup
 		-skipMacroValidation \
 		build
 
-# Build locally with automatic Apple Development signing and the configured iCloud container.
+# Build locally with automatic Apple Development signing.
 local: check setup
 	@echo "Building VoiceInk for local use with automatic Apple Development signing..."
 	@rm -rf "$(LOCAL_DERIVED_DATA)"

@@ -29,7 +29,7 @@ final class WordReplacementService {
     private init() {}
 
     func applyReplacements(to text: String, using context: ModelContext) -> String {
-        // `isEnabled` is retained only for store and CloudKit compatibility.
+        // `isEnabled` is retained only for local store compatibility.
         // Replacement rules are intentionally always active.
         let descriptor = FetchDescriptor<WordReplacement>()
 

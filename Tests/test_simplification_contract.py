@@ -134,5 +134,27 @@ class SimplificationContractTests(unittest.TestCase):
             self.assertIn(field, transcription_model)
 
 
+    def test_no_icloud_or_cloudkit_sync(self):
+        self.assertFalse(
+            (VOICEINK_DIR / "Features" / "Dictionary" / "Workflows" / "DictionarySyncMaintenance.swift").exists(),
+            "DictionarySyncMaintenance.swift should be removed",
+        )
+        voiceink_swift = (VOICEINK_DIR / "App" / "VoiceInk.swift").read_text(encoding="utf-8")
+        self.assertNotIn("cloudKitDatabase: .private", voiceink_swift)
+        self.assertNotIn("iCloud.com.", voiceink_swift)
+        self.assertIn('dictionary.store', voiceink_swift)
+
+        pbxproj = (REPO_ROOT / "VoiceInk.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+        self.assertNotIn("CloudKit.framework", pbxproj)
+
+        for ent_name in ("VoiceInk.entitlements", "VoiceInk.local.entitlements"):
+            ent_text = (VOICEINK_DIR / ent_name).read_text(encoding="utf-8")
+            for forbidden in ("icloud-services", "icloud-container-identifiers", "icloud-container-environment", "aps-environment"):
+                self.assertNotIn(forbidden, ent_text, f"{forbidden} must be removed from {ent_name}")
+
+        for swift_file in VOICEINK_DIR.rglob("*.swift"):
+            text = swift_file.read_text(encoding="utf-8")
+            self.assertNotIn("NSPersistentCloudKitContainer", text, f"CloudKit ref in {swift_file}")
+
 if __name__ == "__main__":
     unittest.main()

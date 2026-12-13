@@ -108,8 +108,6 @@ cat > "$OUTPUT_DIR/ExportOptions.plist" <<PLIST
     <string>Developer ID Application</string>
     <key>teamID</key>
     <string>$TEAM_ID</string>
-    <key>iCloudContainerEnvironment</key>
-    <string>Production</string>
 </dict>
 </plist>
 PLIST
