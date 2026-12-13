@@ -10,10 +10,19 @@ struct AutoLearnCorrectionDiffTests {
         let suite = "VoiceInkMergeTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        require(AutoLearnSettings.defaultMinimumCorrections == 2,
+                "minimumCorrections default must be 2")
+        require(AutoLearnSettings.minimumCorrections(in: defaults) == 2,
+                "unregistered defaults must still fall back to defaultMinimumCorrections (2)")
         AutoLearnSettings.registerDefaults(defaults: defaults)
         require(defaults.bool(forKey: AutoLearnSettings.isEnabledKey), "AutoLearn must default to enabled")
         require(defaults.integer(forKey: AutoLearnSettings.minimumCorrectionsKey) == AutoLearnSettings.defaultMinimumCorrections,
                 "minimumCorrections default mismatch")
+        require(AutoLearnSettings.minimumCorrections(in: defaults) == 2,
+                "registered minimumCorrections must read 2")
+        defaults.set(1, forKey: AutoLearnSettings.minimumCorrectionsKey)
+        require(AutoLearnSettings.minimumCorrections(in: defaults) == 1,
+                "explicit minimumCorrections=1 must remain respected")
         print("PASS AutoLearnSettings defaults registered")
 
         let original = "オーケストレーターが準備してからワーカーはディープシークを使って実行して、レビュアーはソルを使います。"
@@ -150,5 +159,89 @@ struct AutoLearnCorrectionDiffTests {
         let erasedResolved = erasedThenTyped.resolveFinalFieldText(currentFieldText: example1Candidate)
         require(erasedResolved?.text == "", "full erase followed by next message must remain discarded")
         print("PASS AutoLearnAXRuntime post-blank snapshot locking")
+
+        // Layer 1-1: boundary punctuation must not count as shared content, and one-sided collapse must be rejected.
+        let longSentence = "18番は根拠表もちゃんと書き換わってるんだっけ。"
+        require(CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: longSentence,
+            corrected: "q"
+        )).isEmpty, "real-world example 1 (long sentence -> q) must not produce candidates")
+        require(CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: longSentence,
+            corrected: "q。"
+        )).isEmpty, "real-world example 1 sharing trailing period must not produce candidates")
+        require(CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: "18番は根拠表もちゃんと書き換わってるんだっけ",
+            corrected: "は q"
+        )).isEmpty, "one-sided disproportionate collapse sharing one particle must be rejected")
+        let trailingPeriodValid = CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: "ギットハブ。",
+            corrected: "GitHub。"
+        ))
+        require(trailingPeriodValid.count == 1, "legitimate short replacement with shared trailing period must remain accepted")
+        print("PASS Layer 1-1 boundary and disproportionate rewrite guards")
+
+        // Layer 1-2: single ASCII letter and extreme length collapse must be rejected while 1-char Japanese stays allowed.
+        require(!AutoLearnLocalReviewPolicy.accepts(source: "18番は根拠表もちゃんと書き換わってるんだっけ", destination: "q"),
+                "long sentence -> q must be rejected by policy")
+        require(!AutoLearnLocalReviewPolicy.accepts(source: "テスト", destination: "q"),
+                "single ASCII letter destination must be rejected")
+        require(!AutoLearnLocalReviewPolicy.accepts(source: nil, destination: "q"),
+                "standalone single ASCII letter must be rejected")
+        require(!AutoLearnLocalReviewPolicy.accepts(source: "18番は根拠表もちゃんと書き換わってるんだっけ", destination: "あ"),
+                "long sentence collapsing to single Japanese char must be rejected")
+        require(!AutoLearnLocalReviewPolicy.accepts(source: "18番は根拠表もちゃんと書き換わってるんだっけ", destination: "確認"),
+                "extreme length collapse (20+ chars -> 2 chars) must be rejected")
+        require(AutoLearnLocalReviewPolicy.accepts(source: "早", destination: "速"),
+                "single-char Japanese homophone 早 -> 速 must remain accepted by policy")
+        print("PASS Layer 1-2 length collapse and single ASCII letter guards")
+
+        // Plan B: contextual reading similarity gate in AutoLearnLocalReviewer.
+        let reviewer = AutoLearnLocalReviewer()
+        let realExample1Decisions = try await reviewer.review([
+            .init(candidateID: UUID(), originalText: longSentence, correctedText: "q"),
+            .init(candidateID: UUID(), originalText: longSentence, correctedText: "q。"),
+        ])
+        require(realExample1Decisions.isEmpty, "real-world example 1 must be rejected by local reviewer")
+
+        let realExample2Decisions = try await reviewer.review([
+            .init(candidateID: UUID(), originalText: "修正", correctedText: "提案"),
+            .init(candidateID: UUID(), originalText: "この部分を修正します", correctedText: "この部分を提案します"),
+        ])
+        require(realExample2Decisions.isEmpty, "real-world example 2 (修正 -> 提案) must be rejected by reading gate")
+
+        let hayasugiruID = UUID()
+        let hayakuID = UUID()
+        let standaloneHayaID = UUID()
+        let hayaDecisions = try await reviewer.review([
+            .init(candidateID: hayasugiruID, originalText: "処理が早すぎる", correctedText: "処理が速すぎる"),
+            .init(candidateID: hayakuID, originalText: "早く対応して", correctedText: "速く対応して"),
+            .init(candidateID: standaloneHayaID, originalText: "早", correctedText: "速"),
+        ])
+        require(hayaDecisions.count == 3, "legitimate 早 -> 速 cases (contextual and standalone) must all pass reading gate")
+        require(hayaDecisions.allSatisfy { $0.incorrectTextToReplace == "早" && $0.correctedVocabularyTerm == "速" },
+                "早 -> 速 decisions must extract exact replacement pair")
+
+        let translitDecisions = try await reviewer.review([
+            .init(candidateID: UUID(), originalText: "ワーカーは", correctedText: "workerは"),
+            .init(candidateID: UUID(), originalText: "ディープシークを使って", correctedText: "deepseekを使って"),
+            .init(candidateID: UUID(), originalText: "レビュアーはソルを使います", correctedText: "レビュアーはsolを使います"),
+        ])
+        require(translitDecisions.count == 3, "Japanese-to-English phonetic transliterations must pass reading gate")
+
+        let englishNameDecision = try await reviewer.review([
+            .init(candidateID: UUID(), originalText: "Please call Prakash Joshi Pages tomorrow.", correctedText: "Please call Prakash Joshi Pax tomorrow."),
+        ])
+        require(englishNameDecision.count == 1, "English phonetic proper-noun correction must pass reading gate")
+        print("PASS Plan B contextual reading similarity gate")
+
+        // Layer 1-3: tightened snapshot sampling and throttling intervals.
+        require(AutoLearnLimits.snapshotSamplingIntervalNanoseconds == 500_000_000,
+                "snapshot sampling interval must be tightened to 500ms")
+        require(AutoLearnLimits.snapshotTimerThrottleNanoseconds == 250_000_000,
+                "snapshot timer throttle window must be 250ms")
+        require(AutoLearnLimits.valueChangeTrailingSampleDelayNanoseconds == 250_000_000,
+                "value-change trailing sample delay must be 250ms")
+        print("PASS Layer 1-3 snapshot polling intervals")
     }
 }

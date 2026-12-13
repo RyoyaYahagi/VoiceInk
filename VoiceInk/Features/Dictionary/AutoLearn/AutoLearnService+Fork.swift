@@ -8,7 +8,7 @@ extension AutoLearnService {
     /// 入力欄の値が変わったら読み直す。打鍵ごとに通知が来るため、
     /// 読み取り中に届いた通知は 1 回分の読み直しにまとめる。
     func valueMayHaveChanged(token: AutoLearnPasteToken) async {
-        guard AutoLearnSettings.isEnabled, activeToken == token else { return }
+        guard isEnabled, activeToken == token else { return }
         guard !valueSampleInFlight else {
             valueSampleRequested = true
             return
@@ -18,10 +18,21 @@ extension AutoLearnService {
         repeat {
             valueSampleRequested = false
             guard await sampleSnapshotIfActive(token: token) else { return }
-            if activeToken == token {
-                refreshedByValueChangeSinceLastSample = true
-            }
         } while valueSampleRequested
+        if activeToken == token {
+            scheduleTrailingSample(token: token)
+        }
+    }
+
+    private func scheduleTrailingSample(token: AutoLearnPasteToken) {
+        trailingSampleTask?.cancel()
+        trailingSampleTask = Task { [weak self] in
+            guard let self,
+                await self.sleep(nanoseconds: AutoLearnLimits.valueChangeTrailingSampleDelayNanoseconds),
+                !Task.isCancelled
+            else { return }
+            _ = await self.sampleSnapshotIfActive(token: token)
+        }
     }
 
     /// 貼り付け直後の読み取りをリトライ付きで行い、成否の統計記録と健全性警告通知まで担当する。
@@ -113,12 +124,26 @@ extension AutoLearnService {
         }
     }
 
+    nonisolated static func shouldSkipTimerSample(
+        lastSampleUptimeNanoseconds: UInt64,
+        nowUptimeNanoseconds: UInt64,
+        minimumIntervalNanoseconds: UInt64 = AutoLearnLimits.snapshotTimerThrottleNanoseconds
+    ) -> Bool {
+        guard lastSampleUptimeNanoseconds > 0, nowUptimeNanoseconds >= lastSampleUptimeNanoseconds else {
+            return false
+        }
+        return (nowUptimeNanoseconds - lastSampleUptimeNanoseconds) < minimumIntervalNanoseconds
+    }
+
     func sampleSnapshotForTimerIfNeeded(token: AutoLearnPasteToken) async -> Bool {
-        guard activeToken == token, AutoLearnSettings.isEnabled else { return false }
-        // Skip only the tick already covered by a recent value-change refresh
-        // so editors without AXValueChanged still preserve lastReadableText.
-        if refreshedByValueChangeSinceLastSample {
-            refreshedByValueChangeSinceLastSample = false
+        guard activeToken == token, isEnabled else { return false }
+        // 直前の読み直しから十分短時間なティックだけを間引き、
+        // 送信空欄化（AXValueChanged 未発火）の見逃し窓を 1 周期丸ごと広げないようにする。
+        let now = DispatchTime.now().uptimeNanoseconds
+        if Self.shouldSkipTimerSample(
+            lastSampleUptimeNanoseconds: lastSnapshotSampleUptimeNanoseconds,
+            nowUptimeNanoseconds: now
+        ) {
             return true
         }
         return await sampleSnapshotIfActive(token: token)
@@ -126,7 +151,8 @@ extension AutoLearnService {
 
     /// 1 回分の読み直し。セッションが続いていれば true を返す。
     func sampleSnapshotIfActive(token: AutoLearnPasteToken) async -> Bool {
-        guard activeToken == token, AutoLearnSettings.isEnabled else { return false }
+        guard activeToken == token, isEnabled else { return false }
+        lastSnapshotSampleUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
         let didLockAfterBlank = await accessibilityRuntime.refreshSnapshot(token: token)
         if didLockAfterBlank {
             // Finalize immediately once a chat send clears the field so later messages

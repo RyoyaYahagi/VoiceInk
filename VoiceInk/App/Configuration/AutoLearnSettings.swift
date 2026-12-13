@@ -3,7 +3,7 @@ import Foundation
 enum AutoLearnSettings {
     static let isEnabledKey = "IsAutoLearnDictionaryEnabled"
     static let minimumCorrectionsKey = "AutoLearnDictionaryMinimumCorrections"
-    static let defaultMinimumCorrections = 1
+    static let defaultMinimumCorrections = 2
     static let hasFailureKey = "AutoLearnDictionaryHasFailure"
     static let failureMessageKey = "AutoLearnDictionaryFailureMessage"
     static let dataHealthFailureKey = "AutoLearnDictionaryIsDataHealthFailure"
@@ -20,7 +20,14 @@ enum AutoLearnSettings {
     }
 
     static var minimumCorrections: Int {
-        clampedMinimumCorrections(UserDefaults.standard.integer(forKey: minimumCorrectionsKey))
+        minimumCorrections(in: .standard)
+    }
+
+    static func minimumCorrections(in defaults: UserDefaults) -> Int {
+        guard defaults.object(forKey: minimumCorrectionsKey) != nil else {
+            return defaultMinimumCorrections
+        }
+        return clampedMinimumCorrections(defaults.integer(forKey: minimumCorrectionsKey))
     }
 
     static func clampedMinimumCorrections(_ value: Int) -> Int {
