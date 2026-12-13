@@ -84,5 +84,71 @@ struct AutoLearnCorrectionDiffTests {
             baselineFieldText: "最後のパーセントって入れる"
         ), "minor trailing trim before send must preserve lastReadableText")
         print("PASS AutoLearnAXRuntime blank full-erase detection")
+
+        // Cross-message unrelated replacements (real-world chat send + next message cases) must be rejected.
+        let example1Original = "大丈夫、そうだった。あと、入力文字起こしした文章と、私が訂正した記録って残ってるんでしたっけ？諸々"
+        let example1Candidate = "これって voiceink"
+        require(CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: example1Original,
+            corrected: example1Candidate
+        )).isEmpty, "example 1 cross-message replacement must not produce candidates")
+        let example1Review = try await AutoLearnLocalReviewer().review([
+            .init(candidateID: UUID(), originalText: example1Original, correctedText: example1Candidate)
+        ])
+        require(example1Review.isEmpty, "example 1 cross-message replacement must be rejected by local reviewer")
+
+        let example2Original = "これって voiceinkのforkから外れて新規レポでもいいのかな"
+        let example2Candidate = "じゃあそうしたい　改名するとしたら"
+        require(CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: example2Original,
+            corrected: example2Candidate
+        )).isEmpty, "example 2 cross-message replacement must not produce candidates")
+        let example2Review = try await AutoLearnLocalReviewer().review([
+            .init(candidateID: UUID(), originalText: example2Original, correctedText: example2Candidate)
+        ])
+        require(example2Review.isEmpty, "example 2 cross-message replacement must be rejected by local reviewer")
+
+        // Unrelated sentences sharing an accidental single particle must also be rejected.
+        require(CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: "これは昨日話したプロジェクトの進捗報告です",
+            corrected: "明日の会議は午後からに変更してください"
+        )).isEmpty, "unrelated sentences sharing a single particle must not produce candidates")
+        require(CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: example2Original,
+            corrected: "じゃあそうしたい　改名するとしたら？あとautolearnが変かも"
+        )).isEmpty, "full unrelated sentence replacement must not produce candidates")
+
+        // Legitimate standalone short proper-noun replacement must still be accepted.
+        let standaloneProperNoun = CorrectionDiffEngine.candidates(from: AutoLearnRevision(
+            original: "プラカシュ ジョシ ペイジズ",
+            corrected: "Prakash Joshi Pax"
+        ))
+        require(standaloneProperNoun.count == 1, "standalone short proper-noun replacement must remain accepted")
+        print("PASS cross-message unrelated replacement rejection")
+
+        // Once a chat field goes blank (send), subsequent messages must not overwrite the session.
+        var unchangedSend = AutoLearnAXRuntime.SnapshotState(baselineFieldText: example1Original)
+        require(unchangedSend.recordObservedFieldText(""), "first blank observation must lock snapshot")
+        require(!unchangedSend.recordObservedFieldText(example1Candidate), "post-blank text must not unlock snapshot")
+        require(unchangedSend.lastReadableText == example1Original, "post-blank message must not overwrite lastReadableText")
+        let unchangedResolved = unchangedSend.resolveFinalFieldText(currentFieldText: example1Candidate)
+        require(unchangedResolved?.text == example1Original, "final snapshot after send must stay at baseline, not next message")
+
+        // Chat send after a real correction must preserve the edited text and ignore later messages.
+        var editedSend = AutoLearnAXRuntime.SnapshotState(baselineFieldText: "明日はギットハブで確認します。")
+        require(!editedSend.recordObservedFieldText("明日はGitHubで確認します。"), "non-blank edit must not lock snapshot")
+        require(editedSend.recordObservedFieldText(""), "send clearing field must lock snapshot")
+        require(!editedSend.recordObservedFieldText(example2Candidate), "subsequent message after edited send must be ignored")
+        let editedResolved = editedSend.resolveFinalFieldText(currentFieldText: example2Candidate)
+        require(editedResolved?.text == "明日はGitHubで確認します。", "edited text before send must be preserved across later input")
+
+        // Full erase followed by a new message must stay discarded instead of learning the new message.
+        var erasedThenTyped = AutoLearnAXRuntime.SnapshotState(baselineFieldText: "最後のパーセントって入れる")
+        _ = erasedThenTyped.recordObservedFieldText("最")
+        require(erasedThenTyped.recordObservedFieldText(""), "blank after full erase must lock snapshot")
+        _ = erasedThenTyped.recordObservedFieldText(example1Candidate)
+        let erasedResolved = erasedThenTyped.resolveFinalFieldText(currentFieldText: example1Candidate)
+        require(erasedResolved?.text == "", "full erase followed by next message must remain discarded")
+        print("PASS AutoLearnAXRuntime post-blank snapshot locking")
     }
 }

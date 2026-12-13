@@ -1,20 +1,33 @@
 import Foundation
 
 enum CorrectionDiffEngine {
+    private static let maximumWholeReplacementSegments = 4
+    private static let maximumWholeReplacementCharacters = 20
+
     static func replacementPair(from revision: AutoLearnRevision) -> (source: String, destination: String)? {
-        let originalSegments = segments(in: revision.original)
-        let correctedSegments = segments(in: revision.corrected)
+        let original = revision.original.precomposedStringWithCanonicalMapping
+        let corrected = revision.corrected.precomposedStringWithCanonicalMapping
+        let originalSegments = segments(in: original)
+        let correctedSegments = segments(in: corrected)
         guard originalSegments.count <= AutoLearnLimits.maximumDiffSegments,
             correctedSegments.count <= AutoLearnLimits.maximumDiffSegments
         else { return nil }
 
         let hunks = segmentHunks(from: originalSegments, to: correctedSegments)
+        guard isPlausibleCorrectionRevision(
+            original: original,
+            corrected: corrected,
+            originalSegments: originalSegments,
+            correctedSegments: correctedSegments,
+            hunks: hunks
+        ) else { return nil }
         guard hunks.count == 1, let hunk = hunks.first,
+            !hunkSpansBoundary(hunk, originalSegments: originalSegments, correctedSegments: correctedSegments),
             hunk.originalRange.count <= AutoLearnLimits.maximumCandidateSegments,
             hunk.correctedRange.count <= AutoLearnLimits.maximumCandidateSegments,
-            let source = fragment(from: revision.original, segments: originalSegments,
+            let source = fragment(from: original, segments: originalSegments,
                 segmentRange: hunk.originalRange),
-            let destination = fragment(from: revision.corrected, segments: correctedSegments,
+            let destination = fragment(from: corrected, segments: correctedSegments,
                 segmentRange: hunk.correctedRange)
         else { return nil }
 
@@ -37,7 +50,7 @@ enum CorrectionDiffEngine {
     }
 
     private static let trailingSentencePunctuation: Set<Character> = [
-        ".", ",", "!", "?", ";", ":", "…",
+        ".", ",", "!", "?", ";", ":", "…", "。", "、", "！", "？",
     ]
     private static let leadingWrappers: Set<Character> = [
         "\"", "“", "‘", "(", "[", "{",
@@ -60,12 +73,22 @@ enum CorrectionDiffEngine {
         }
 
         let hunks = segmentHunks(from: originalSegments, to: correctedSegments)
+        guard isPlausibleCorrectionRevision(
+            original: original,
+            corrected: corrected,
+            originalSegments: originalSegments,
+            correctedSegments: correctedSegments,
+            hunks: hunks
+        ) else {
+            return []
+        }
         var seen = Set<String>()
         var extracted: [(candidate: DetectedCorrectionCandidate, pair: (source: String, destination: String))] = []
 
         for (hunkIndex, hunk) in hunks.enumerated() {
             guard !hunk.originalRange.isEmpty,
                 !hunk.correctedRange.isEmpty,
+                !hunkSpansBoundary(hunk, originalSegments: originalSegments, correctedSegments: correctedSegments),
                 hunk.originalRange.count <= AutoLearnLimits.maximumCandidateSegments,
                 hunk.correctedRange.count <= AutoLearnLimits.maximumCandidateSegments
             else {
@@ -225,7 +248,11 @@ enum CorrectionDiffEngine {
         in text: String
     ) -> Bool {
         let character = text[index]
-        if structuralSeparators.contains(character) || character == "、" || character == "。" { return true }
+        if structuralSeparators.contains(character)
+            || character == "、" || character == "。" || character == "？" || character == "！"
+        {
+            return true
+        }
 
         if character == "." {
             let next = text.index(after: index)
@@ -393,20 +420,67 @@ enum CorrectionDiffEngine {
         }
     }
 
+    // Reject wholesale rewrites of unrelated messages (for example when a chat send
+    // is missed and a later message occupies the same field) while still allowing
+    // standalone single-word or short proper-noun replacements.
+    private static func isPlausibleCorrectionRevision(
+        original: String,
+        corrected: String,
+        originalSegments: [TextSegment],
+        correctedSegments: [TextSegment],
+        hunks: [SegmentHunk]
+    ) -> Bool {
+        guard !hunks.isEmpty else { return false }
+        let changedOriginal = hunks.reduce(0) { $0 + $1.originalRange.count }
+        let changedCorrected = hunks.reduce(0) { $0 + $1.correctedRange.count }
+        let unchangedOriginal = originalSegments.count - changedOriginal
+        let unchangedCorrected = correctedSegments.count - changedCorrected
+
+        if unchangedOriginal == 0 || unchangedCorrected == 0 {
+            let hasBoundary = originalSegments.contains(where: \.isBoundary)
+                || correctedSegments.contains(where: \.isBoundary)
+            guard !hasBoundary else { return false }
+            return originalSegments.count <= maximumWholeReplacementSegments
+                && correctedSegments.count <= maximumWholeReplacementSegments
+                && original.count <= maximumWholeReplacementCharacters
+                && corrected.count <= maximumWholeReplacementCharacters
+        }
+
+        // Reject long unrelated sentences that happen to share one accidental particle.
+        if max(originalSegments.count, correctedSegments.count) >= 6,
+            unchangedOriginal * 3 < originalSegments.count,
+            unchangedCorrected * 3 < correctedSegments.count
+        {
+            return false
+        }
+        return true
+    }
+
+    private static func hunkSpansBoundary(
+        _ hunk: SegmentHunk,
+        originalSegments: [TextSegment],
+        correctedSegments: [TextSegment]
+    ) -> Bool {
+        originalSegments[hunk.originalRange].contains(where: \.isBoundary)
+            || correctedSegments[hunk.correctedRange].contains(where: \.isBoundary)
+    }
+
     private static func isWithinUnspacedPrivacyLimit(
         _ source: String,
         _ destination: String
     ) -> Bool {
-        guard !source.contains(where: { $0.isWhitespace }),
-            !destination.contains(where: { $0.isWhitespace }),
-            source.unicodeScalars.contains(where: { isCompactScriptScalar($0) })
-                || destination.unicodeScalars.contains(where: { isCompactScriptScalar($0) })
+        isTermWithinUnspacedPrivacyLimit(source)
+            && isTermWithinUnspacedPrivacyLimit(destination)
+    }
+
+    private static func isTermWithinUnspacedPrivacyLimit(_ term: String) -> Bool {
+        guard !term.contains(where: { $0.isWhitespace }),
+            term.unicodeScalars.contains(where: { isCompactScriptScalar($0) })
         else {
             return true
         }
 
-        return source.count <= AutoLearnLimits.maximumUnspacedCandidateCharacters
-            && destination.count <= AutoLearnLimits.maximumUnspacedCandidateCharacters
+        return term.count <= AutoLearnLimits.maximumUnspacedCandidateCharacters
     }
 
     private static func isCompactScriptScalar(_ scalar: Unicode.Scalar) -> Bool {

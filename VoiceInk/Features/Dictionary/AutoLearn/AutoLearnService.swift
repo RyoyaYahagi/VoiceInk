@@ -382,7 +382,7 @@ actor AutoLearnService {
         }
     }
 
-    private func completeSession(token: AutoLearnPasteToken) async {
+    func completeSession(token: AutoLearnPasteToken) async {
         guard activeToken == token else { return }
         resetObservation()
         await persistFinishedSession(token: token)
