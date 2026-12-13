@@ -128,11 +128,11 @@ for line in sys.stdin:
     audio = req["audio"]
     rid = req["id"]
     if audio.endswith("ok.wav"):
-        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 2, "processed_sec": 25.0, "total_sec": 50.0, "elapsed_sec": 2.0, "chunk_text": "一段落"}), flush=True)
-        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 2, "chunk_count": 2, "processed_sec": 50.0, "total_sec": 50.0, "elapsed_sec": 4.0, "chunk_text": "二段落"}), flush=True)
-        print(json.dumps({"id": rid, "text": "一段落二段落。", "punctuation": "applied"}), flush=True)
+        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 2, "processed_sec": 25.0, "total_sec": 50.0, "elapsed_sec": 2.0, "chunk_text": "一段落"}, ensure_ascii=False), flush=True)
+        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 2, "chunk_count": 2, "processed_sec": 50.0, "total_sec": 50.0, "elapsed_sec": 4.0, "chunk_text": "二段落"}, ensure_ascii=False), flush=True)
+        print(json.dumps({"id": rid, "text": "一段落二段落。", "punctuation": "applied"}, ensure_ascii=False), flush=True)
     elif audio.endswith("crash.wav"):
-        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 3, "processed_sec": 25.0, "total_sec": 75.0, "elapsed_sec": 2.0, "chunk_text": "途中までの結果"}), flush=True)
+        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 3, "processed_sec": 25.0, "total_sec": 75.0, "elapsed_sec": 2.0, "chunk_text": "途中までの結果"}, ensure_ascii=False), flush=True)
         sys.exit(1)
 """
         try fakeScriptBody.write(to: fakeWorkerScript, atomically: true, encoding: .utf8)

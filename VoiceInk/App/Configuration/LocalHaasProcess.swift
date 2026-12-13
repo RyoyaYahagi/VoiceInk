@@ -294,7 +294,7 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
                     }
                     func scheduleChunkDeadline() {
                         chunkDeadline?.cancel()
-                        let item = DispatchWorkItem { [weak self] in
+                        let item = DispatchWorkItem { [weak self = self] in
                             self?.terminate(reason: .timedOut)
                         }
                         chunkDeadline = item
