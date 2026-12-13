@@ -27,6 +27,7 @@ class TranscriptionPipeline {
         vocabulary: CustomVocabulary,
         sendAfterPaste: Bool = false,
         onStateChange: @escaping (RecordingState) -> Void,
+        onProgress: (@Sendable (TranscriptionProgress) -> Void)? = nil,
         shouldCancel: () -> Bool,
         onCancel: @escaping () async -> Void,
         onDismiss: @escaping () async -> Void
@@ -62,13 +63,14 @@ class TranscriptionPipeline {
             return
         }
 
+        let transcriptionStart = Date()
         do {
-            let transcriptionStart = Date()
             let result = try await serviceRegistry.transcribeRecording(
                 audioURL: audioURL,
                 configuration: transcriptionConfiguration,
                 session: session,
                 vocabulary: vocabulary,
+                onProgress: onProgress,
                 shouldCancel: shouldCancel
             )
             var text = TranscriptionOutputFilter.filter(result.text, language: transcriptionConfiguration.language)
@@ -101,6 +103,28 @@ class TranscriptionPipeline {
             transcription.transcriptionDuration = transcriptionDuration
             finalText = cleanedText
             transcription.transcriptionStatus = TranscriptionStatus.completed.rawValue
+        } catch let LocalHaasError.partialTranscriptionFailed(partialText, _, _, _) {
+            let filtered = TranscriptionOutputFilter.filter(partialText, language: transcriptionConfiguration.language)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let replaced = WordReplacementService.shared.applyReplacements(to: filtered, using: modelContext)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let actualDuration = await AudioFileMetadata.duration(for: audioURL)
+            if !replaced.isEmpty {
+                transcription.text = replaced
+                transcription.duration = actualDuration
+                transcription.transcriptionModelName = model.displayName
+                transcription.transcriptionDuration = Date().timeIntervalSince(transcriptionStart)
+                transcription.transcriptionStatus = TranscriptionStatus.partial.rawValue
+                NotificationManager.shared.showNotification(
+                    title: "文字起こしが途中で失敗しました。途中までの結果を履歴に保存しました。",
+                    type: .warning,
+                    duration: 4.5
+                )
+            } else {
+                let errorDescription = LocalHaasError.workerFailed.errorDescription ?? "Transcription failed"
+                transcription.text = String(format: String(localized: "Transcription Failed: %@"), errorDescription)
+                transcription.transcriptionStatus = TranscriptionStatus.failed.rawValue
+            }
         } catch {
             let errorDescription = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             transcription.text = String(format: String(localized: "Transcription Failed: %@"), errorDescription)

@@ -222,21 +222,32 @@ struct RecorderStatusDisplay: View {
     let currentState: RecordingState
     let audioMeterProvider: () -> AudioMeter
     let menuBarHeight: CGFloat?
+    let progress: TranscriptionProgress?
+    let compactProgress: Bool
 
     init(
         currentState: RecordingState,
         audioMeterProvider: @escaping () -> AudioMeter,
-        menuBarHeight: CGFloat? = nil
+        menuBarHeight: CGFloat? = nil,
+        progress: TranscriptionProgress? = nil,
+        compactProgress: Bool = false
     ) {
         self.currentState = currentState
         self.audioMeterProvider = audioMeterProvider
         self.menuBarHeight = menuBarHeight
+        self.progress = progress
+        self.compactProgress = compactProgress
     }
 
     var body: some View {
         Group {
             if currentState == .transcribing || currentState == .enhancing {
-                ProcessingStatusDisplay(mode: .transcribing, color: .white).transition(.opacity)
+                ProcessingStatusDisplay(
+                    mode: .transcribing,
+                    color: .white,
+                    progress: progress,
+                    compact: compactProgress
+                ).transition(.opacity)
             } else if currentState == .recording {
                 AudioVisualizer(
                     audioMeterProvider: audioMeterProvider,

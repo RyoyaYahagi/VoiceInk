@@ -121,6 +121,70 @@ private enum LocalHaasWorkerWaiter {
     }
 }
 
+
+/// Tracks chunked transcription progress, EMA-smoothed ETA, and partial text for crash/timeout recovery.
+struct LocalHaasProgressTracker: Sendable {
+    private static let emaAlpha = 0.4
+
+    private var previousProcessedSec: Double = 0
+    private var previousElapsedSec: Double = 0
+    private var smoothedRTF: Double?
+    private(set) var receivedChunkTexts: [String] = []
+    private(set) var lastCompletedChunks: Int = 0
+    private(set) var lastTotalChunks: Int = 0
+
+    var joinedPartialText: String {
+        receivedChunkTexts.joined()
+    }
+
+    mutating func recordChunk(
+        chunkIndex: Int,
+        chunkCount: Int,
+        processedSec: Double,
+        totalSec: Double,
+        elapsedSec: Double,
+        chunkText: String
+    ) -> TranscriptionProgress {
+        if !chunkText.isEmpty {
+            receivedChunkTexts.append(chunkText)
+        }
+        lastCompletedChunks = max(lastCompletedChunks, chunkIndex)
+        lastTotalChunks = max(lastTotalChunks, chunkCount)
+
+        let chunkAudio = max(0.001, processedSec - previousProcessedSec)
+        let chunkElapsed = max(0.0, elapsedSec - previousElapsedSec)
+        let rtf = chunkElapsed / chunkAudio
+        if rtf.isFinite && rtf > 0 {
+            if let existing = smoothedRTF {
+                smoothedRTF = Self.emaAlpha * rtf + (1.0 - Self.emaAlpha) * existing
+            } else {
+                smoothedRTF = rtf
+            }
+        }
+        previousProcessedSec = processedSec
+        previousElapsedSec = elapsedSec
+
+        let remainingAudio = max(0.0, totalSec - processedSec)
+        let estimatedRemaining: TimeInterval?
+        if chunkIndex >= chunkCount || remainingAudio <= 0.05 {
+            estimatedRemaining = 0
+        } else if let rtf = smoothedRTF, rtf > 0 {
+            estimatedRemaining = remainingAudio * rtf
+        } else {
+            estimatedRemaining = nil
+        }
+
+        return TranscriptionProgress(
+            completedChunks: chunkIndex,
+            totalChunks: chunkCount,
+            processedAudioSeconds: processedSec,
+            totalAudioSeconds: totalSec,
+            elapsedSeconds: elapsedSec,
+            estimatedRemainingSeconds: estimatedRemaining
+        )
+    }
+}
+
 private enum LocalHaasTerminationReason {
     case none, cancelled, timedOut
 }
@@ -196,10 +260,24 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
         }
     }
 
-    func send(requestID: String, audioURL: URL, timeout: TimeInterval) async throws -> Data {
+    func send(
+        requestID: String,
+        audioURL: URL,
+        timeout: TimeInterval,
+        onProgress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> Data {
         struct Request: Encodable {
             let id: String
             let audio: String
+        }
+        struct ProgressEnvelope: Decodable {
+            let type: String?
+            let chunk_index: Int?
+            let chunk_count: Int?
+            let processed_sec: Double?
+            let total_sec: Double?
+            let elapsed_sec: Double?
+            let chunk_text: String?
         }
         var payload = try JSONEncoder().encode(Request(id: requestID, audio: audioURL.path))
         payload.append(0x0A)
@@ -208,18 +286,73 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
             try await withCheckedThrowingContinuation { continuation in
                 let reply = LocalHaasWorkerReply<Data>(continuation)
                 ioQueue.async {
-                    let deadline = DispatchWorkItem { [weak self] in
+                    let chunkTimeout = max(1, timeout)
+                    let overallCap = max(chunkTimeout * 4, 600)
+                    var chunkDeadline: DispatchWorkItem?
+                    let overallDeadline = DispatchWorkItem { [weak self] in
                         self?.terminate(reason: .timedOut)
                     }
-                    DispatchQueue.global().asyncAfter(deadline: .now() + max(1, timeout), execute: deadline)
-                    defer { deadline.cancel() }
+                    func scheduleChunkDeadline() {
+                        chunkDeadline?.cancel()
+                        let item = DispatchWorkItem { [weak self] in
+                            self?.terminate(reason: .timedOut)
+                        }
+                        chunkDeadline = item
+                        DispatchQueue.global().asyncAfter(deadline: .now() + chunkTimeout, execute: item)
+                    }
+
+                    DispatchQueue.global().asyncAfter(deadline: .now() + overallCap, execute: overallDeadline)
+                    scheduleChunkDeadline()
+                    defer {
+                        chunkDeadline?.cancel()
+                        overallDeadline.cancel()
+                    }
+
+                    var tracker = LocalHaasProgressTracker()
+                    let decoder = JSONDecoder()
 
                     do {
                         try self.stdinPipe.fileHandleForWriting.write(contentsOf: payload)
-                        let line = try self.readLine()
-                        reply.resolve(.success(line))
+                        while true {
+                            let line = try self.readLine()
+                            if let envelope = try? decoder.decode(ProgressEnvelope.self, from: line),
+                               envelope.type == "progress",
+                               let chunkIndex = envelope.chunk_index,
+                               let chunkCount = envelope.chunk_count
+                            {
+                                // Reset per-chunk idle deadline so long audio never times out while making progress.
+                                scheduleChunkDeadline()
+                                let progress = tracker.recordChunk(
+                                    chunkIndex: chunkIndex,
+                                    chunkCount: chunkCount,
+                                    processedSec: envelope.processed_sec ?? 0,
+                                    totalSec: envelope.total_sec ?? 0,
+                                    elapsedSec: envelope.elapsed_sec ?? 0,
+                                    chunkText: envelope.chunk_text ?? ""
+                                )
+                                onProgress?(progress)
+                                continue
+                            }
+                            reply.resolve(.success(line))
+                            return
+                        }
                     } catch {
-                        reply.resolve(.failure(self.mappedError(fallback: error)))
+                        let mapped = self.mappedError(fallback: error)
+                        if mapped is CancellationError {
+                            reply.resolve(.failure(mapped))
+                            return
+                        }
+                        let partial = tracker.joinedPartialText
+                        if !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            reply.resolve(.failure(LocalHaasError.partialTranscriptionFailed(
+                                partialText: partial,
+                                completedChunks: tracker.lastCompletedChunks,
+                                totalChunks: max(tracker.lastTotalChunks, tracker.lastCompletedChunks),
+                                reason: mapped.localizedDescription
+                            )))
+                            return
+                        }
+                        reply.resolve(.failure(mapped))
                     }
                 }
             }
@@ -343,7 +476,11 @@ actor LocalHaasWorker {
         Task { await self.clearStateAfterImmediateTermination() }
     }
 
-    func transcribe(audioURL: URL, timeout: TimeInterval) async throws -> Data {
+    func transcribe(
+        audioURL: URL,
+        timeout: TimeInterval,
+        onProgress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> Data {
         try await acquireCancellableOperation()
         defer { releaseOperation() }
 
@@ -355,7 +492,12 @@ actor LocalHaasWorker {
         let (activeSession, wasReused) = try obtainSession()
         let requestID = UUID().uuidString
         do {
-            let data = try await activeSession.send(requestID: requestID, audioURL: audioURL, timeout: timeout)
+            let data = try await activeSession.send(
+                requestID: requestID,
+                audioURL: audioURL,
+                timeout: timeout,
+                onProgress: onProgress
+            )
             try Task.checkCancellation()
             finishRequest(for: activeSession)
             return data
@@ -363,6 +505,10 @@ actor LocalHaasWorker {
             terminateSession(activeSession)
             if Task.isCancelled || error is CancellationError {
                 throw CancellationError()
+            }
+            if case LocalHaasError.partialTranscriptionFailed = error {
+                // Preserve already-decoded partial chunks immediately instead of discarding them for a full retry.
+                throw error
             }
             if let urlError = error as? URLError, urlError.code == .timedOut {
                 throw urlError
@@ -372,7 +518,10 @@ actor LocalHaasWorker {
             let freshSession = try spawnFreshSession()
             do {
                 let data = try await freshSession.send(
-                    requestID: UUID().uuidString, audioURL: audioURL, timeout: timeout
+                    requestID: UUID().uuidString,
+                    audioURL: audioURL,
+                    timeout: timeout,
+                    onProgress: onProgress
                 )
                 try Task.checkCancellation()
                 finishRequest(for: freshSession)

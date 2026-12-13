@@ -22,6 +22,6 @@ final class LocalHaasTranscriptionService: TranscriptionService {
         timeout: TimeInterval
     ) async throws -> String {
         let runtime = await localRuntime()
-        return try await runtime.transcribe(audioURL: audioURL, timeout: timeout)
+        return try await runtime.transcribe(audioURL: audioURL, timeout: timeout, onProgress: context.onProgress)
     }
 }

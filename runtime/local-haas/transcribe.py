@@ -49,6 +49,74 @@ def read_wave(path):
     return samples, rate
 
 
+LONG_AUDIO_THRESHOLD_SECONDS = 30.0
+CHUNK_TARGET_SECONDS = 25.0
+CHUNK_SEARCH_WINDOW_SECONDS = 2.5
+CHUNK_MIN_TAIL_SECONDS = 5.0
+
+
+class PartialTranscriptionError(RuntimeError):
+    def __init__(self, cause, *, partial_text, completed_chunks, chunk_count):
+        super().__init__(str(cause))
+        self.cause = cause
+        self.partial_text = partial_text
+        self.completed_chunks = completed_chunks
+        self.chunk_count = chunk_count
+
+
+def split_audio_chunks(
+    samples,
+    rate,
+    *,
+    threshold_sec=LONG_AUDIO_THRESHOLD_SECONDS,
+    target_sec=CHUNK_TARGET_SECONDS,
+    search_window_sec=CHUNK_SEARCH_WINDOW_SECONDS,
+    min_tail_sec=CHUNK_MIN_TAIL_SECONDS,
+):
+    import numpy as np
+
+    total = int(samples.size)
+    if total <= 0:
+        return []
+    threshold = int(round(threshold_sec * rate))
+    if total <= threshold:
+        return [(0, total)]
+
+    target_len = max(1, int(round(target_sec * rate)))
+    window = int(round(search_window_sec * rate))
+    min_tail = int(round(min_tail_sec * rate))
+    frame_len = max(1, int(round(0.05 * rate)))
+
+    chunks = []
+    pos = 0
+    while pos < total:
+        remaining = total - pos
+        if remaining <= target_len + min_tail:
+            chunks.append((pos, total))
+            break
+
+        ideal = pos + target_len
+        search_start = max(pos + min_tail, ideal - window)
+        search_end = min(total - min_tail, ideal + window)
+        split_at = ideal
+        if search_end - search_start >= frame_len:
+            region = samples[search_start:search_end]
+            n_frames = region.size // frame_len
+            if n_frames > 0:
+                framed = region[: n_frames * frame_len].reshape(n_frames, frame_len)
+                energies = np.mean(framed * framed, axis=1)
+                # Break ties in favor of the frame closest to the ideal target boundary.
+                centers = search_start + (np.arange(n_frames) * frame_len) + (frame_len // 2)
+                min_energy = float(energies.min())
+                near_min = np.where(energies <= min_energy + 1e-12)[0]
+                best_idx = int(near_min[np.argmin(np.abs(centers[near_min] - ideal))])
+                split_at = int(centers[best_idx])
+
+        chunks.append((pos, split_at))
+        pos = split_at
+    return chunks
+
+
 class SpeechRecognizer:
     def __init__(self, library, model_path):
         lib = c.CDLL(str(library))
@@ -77,18 +145,62 @@ class SpeechRecognizer:
         if status != 0:
             raise RuntimeError((self._last_error() or b'Recognition failed').decode())
 
-    def transcribe(self, audio_path):
-        samples, rate = read_wave(audio_path)
+    def transcribe_samples(self, samples, rate):
+        import numpy as np
+
+        contiguous = np.ascontiguousarray(samples, dtype=np.float32)
         request = c.c_void_p()
         try:
             self._check(self._new_request(self._model, c.byref(request)))
             self._check(
-                self._audio(request, samples.ctypes.data_as(c.POINTER(c.c_float)), samples.size, rate)
+                self._audio(
+                    request,
+                    contiguous.ctypes.data_as(c.POINTER(c.c_float)),
+                    contiguous.size,
+                    rate,
+                )
             )
             self._check(self._transcribe(request))
             return (self._text(self._result(request)) or b'').decode('utf-8')
         finally:
             self._free_request(request)
+
+    def transcribe(self, audio_path):
+        samples, rate = read_wave(audio_path)
+        return self.transcribe_samples(samples, rate)
+
+    def transcribe_chunked(self, audio_path, *, on_chunk=None):
+        samples, rate = read_wave(audio_path)
+        chunks = split_audio_chunks(samples, rate)
+        chunk_count = len(chunks)
+        total_sec = samples.size / float(rate)
+        completed_texts = []
+        started_at = time.monotonic()
+
+        for index, (start, end) in enumerate(chunks, start=1):
+            try:
+                piece = self.transcribe_samples(samples[start:end], rate)
+            except Exception as error:
+                joined = ''.join(completed_texts)
+                if joined.strip():
+                    raise PartialTranscriptionError(
+                        error,
+                        partial_text=joined,
+                        completed_chunks=index - 1,
+                        chunk_count=chunk_count,
+                    ) from error
+                raise
+            completed_texts.append(piece)
+            if on_chunk is not None and chunk_count > 1:
+                on_chunk(
+                    chunk_index=index,
+                    chunk_count=chunk_count,
+                    processed_sec=end / float(rate),
+                    total_sec=total_sec,
+                    elapsed_sec=time.monotonic() - started_at,
+                    chunk_text=piece,
+                )
+        return ''.join(completed_texts), chunk_count
 
     def close(self):
         if self._model:
@@ -181,8 +293,43 @@ def run_worker(library, model_path, horizon_dir, idle_timeout):
                 audio_path = request.get('audio')
                 if not audio_path:
                     raise ValueError('Missing audio path')
-                original = recognizer.transcribe(Path(audio_path))
-                response = _format_transcription(original, get_punctuator, request_id=request_id)
+
+                def emit_progress(*, chunk_index, chunk_count, processed_sec, total_sec, elapsed_sec, chunk_text):
+                    event = {
+                        'type': 'progress',
+                        'chunk_index': chunk_index,
+                        'chunk_count': chunk_count,
+                        'processed_sec': round(processed_sec, 3),
+                        'total_sec': round(total_sec, 3),
+                        'elapsed_sec': round(elapsed_sec, 3),
+                        'chunk_text': chunk_text,
+                    }
+                    if request_id is not None:
+                        event['id'] = request_id
+                    print(json.dumps(event, ensure_ascii=False), flush=True)
+
+                original, chunk_count = recognizer.transcribe_chunked(Path(audio_path), on_chunk=emit_progress)
+                try:
+                    response = _format_transcription(original, get_punctuator, request_id=request_id)
+                except Exception as punct_error:
+                    if original and original.strip():
+                        raise PartialTranscriptionError(
+                            punct_error,
+                            partial_text=original,
+                            completed_chunks=chunk_count,
+                            chunk_count=chunk_count,
+                        ) from punct_error
+                    raise
+            except PartialTranscriptionError as error:
+                # Surface already-recognized chunks via structured protocol fields so Swift can save partial history.
+                response = {
+                    'error': type(error.cause).__name__,
+                    'partial_text': error.partial_text,
+                    'completed_chunks': error.completed_chunks,
+                    'chunk_count': error.chunk_count,
+                }
+                if request_id is not None:
+                    response['id'] = request_id
             except Exception as error:
                 # Do not emit recognized text or arbitrary input values in diagnostics.
                 response = {'error': type(error).__name__}

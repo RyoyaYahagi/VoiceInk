@@ -7,7 +7,13 @@ struct MiniRecorderView<S: RecorderStateProvider & ObservableObject>: View {
 
     private let controlBarHeight: CGFloat = 40
     private let compactWidth: CGFloat = 160
+    private let progressWidth: CGFloat = 220
     private let compactCornerRadius: CGFloat = 20
+
+    private var showsLongProgress: Bool {
+        stateProvider.recordingState == .transcribing
+            && stateProvider.transcriptionProgress?.isLongAudio == true
+    }
 
     private var controlBar: some View {
         HStack(spacing: 0) {
@@ -21,7 +27,8 @@ struct MiniRecorderView<S: RecorderStateProvider & ObservableObject>: View {
 
             RecorderStatusDisplay(
                 currentState: stateProvider.recordingState,
-                audioMeterProvider: recorder.audioMeterSnapshot
+                audioMeterProvider: recorder.audioMeterSnapshot,
+                progress: stateProvider.transcriptionProgress
             )
             .padding(.trailing, 14)
         }
@@ -30,7 +37,8 @@ struct MiniRecorderView<S: RecorderStateProvider & ObservableObject>: View {
 
     var body: some View {
         controlBar
-            .frame(width: compactWidth)
+            .frame(width: showsLongProgress ? progressWidth : compactWidth)
+            .animation(.easeInOut(duration: 0.2), value: showsLongProgress)
             .background(Color.black)
             .clipShape(RoundedRectangle(cornerRadius: compactCornerRadius, style: .continuous))
             .gesture(WindowDragGesture())

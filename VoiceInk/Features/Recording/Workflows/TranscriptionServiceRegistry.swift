@@ -42,6 +42,7 @@ class TranscriptionServiceRegistry {
         configuration: TranscriptionRuntimeConfiguration,
         session: TranscriptionSession?,
         vocabulary: RecordingVocabulary,
+        onProgress: (@Sendable (TranscriptionProgress) -> Void)? = nil,
         shouldCancel: () -> Bool
     ) async throws -> (text: String, modelName: String) {
         let model = configuration.model
@@ -53,11 +54,15 @@ class TranscriptionServiceRegistry {
         do {
             let text: String
             if let session {
-                text = try await session.transcribe(audioURL: audioURL, vocabulary: vocabulary)
+                text = try await session.transcribe(
+                    audioURL: audioURL,
+                    vocabulary: vocabulary,
+                    onProgress: onProgress
+                )
             } else {
                 text = try await transcribe(
                     audioURL: audioURL, model: model,
-                    context: configuration.requestContext.withVocabulary(vocabulary)
+                    context: configuration.requestContext.withVocabulary(vocabulary).withProgress(onProgress)
                 )
             }
             try checkCancellation()
@@ -71,6 +76,6 @@ class TranscriptionServiceRegistry {
     }
 
     func cleanup() async {
-        LocalHaasRuntime.shared.shutdown()
+        await LocalHaasRuntime.shared.shutdown()
     }
 }

@@ -23,7 +23,14 @@ struct NotchRecorderView<S: RecorderStateProvider & ObservableObject>: View {
     private var notchWidth: CGFloat { screenMetrics.notchSize.width }
     private var notchHeight: CGFloat { screenMetrics.notchSize.height }
 
-    private let recordingSideExpansion: CGFloat = 90
+    private var showsLongProgress: Bool {
+        stateProvider.recordingState == .transcribing
+            && stateProvider.transcriptionProgress?.isLongAudio == true
+    }
+
+    private var recordingSideExpansion: CGFloat {
+        showsLongProgress ? 108 : 90
+    }
     private let activeHeightBonus: CGFloat = 6
 
     private var mainRowHeight: CGFloat { notchHeight + activeHeightBonus }
@@ -93,7 +100,9 @@ struct NotchRecorderView<S: RecorderStateProvider & ObservableObject>: View {
                 RecorderStatusDisplay(
                     currentState: stateProvider.recordingState,
                     audioMeterProvider: recorder.audioMeterSnapshot,
-                    menuBarHeight: notchHeight
+                    menuBarHeight: notchHeight,
+                    progress: stateProvider.transcriptionProgress,
+                    compactProgress: true
                 )
             }
             .padding(.trailing, 16)

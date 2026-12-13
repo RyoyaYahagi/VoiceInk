@@ -5,4 +5,9 @@ import Foundation
 protocol RecorderStateProvider: AnyObject {
     var recordingState: RecordingState { get }
     var partialTranscript: String { get }
+    var transcriptionProgress: TranscriptionProgress? { get }
+}
+
+extension RecorderStateProvider {
+    var transcriptionProgress: TranscriptionProgress? { nil }
 }

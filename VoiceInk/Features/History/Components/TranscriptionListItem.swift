@@ -24,6 +24,15 @@ struct TranscriptionListItem: View {
                     Text(transcription.timestamp, format: .dateTime.month(.abbreviated).day().hour().minute())
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.secondary)
+                    if transcription.transcriptionStatus == TranscriptionStatus.partial.rawValue {
+                        Text("途中保存")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
                     Spacer()
                     if transcription.duration > 0 {
                         Text(transcription.duration.formatTiming())

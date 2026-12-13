@@ -75,6 +75,20 @@ struct TranscriptionDetailView: View {
         let enhancementText = transcription.historyEnhancementDetailText
 
         return VStack(alignment: .leading, spacing: 12) {
+            if transcription.transcriptionStatus == TranscriptionStatus.partial.rawValue {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                    Text("文字起こしが途中で中断されたため、途中までの結果を保存しています。下の再文字起こしボタンからやり直せます。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
             if let enhancementText {
                 HistoryTranscriptionTextCard(
                     text: enhancementText,

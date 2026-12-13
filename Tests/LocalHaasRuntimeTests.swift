@@ -98,6 +98,78 @@ struct LocalHaasRuntimeTests {
         _ = try await other.value
         print("PASS: cancelling a request leaves an independent request running")
 
+
+        // Verify LocalHaasProgressTracker ETA smoothing & formatting
+        var tracker = LocalHaasProgressTracker()
+        let p1 = tracker.recordChunk(
+            chunkIndex: 1, chunkCount: 4,
+            processedSec: 25.0, totalSec: 100.0,
+            elapsedSec: 5.0, chunkText: "前半"
+        )
+        precondition(p1.isLongAudio && p1.percentCompleted == 25)
+        precondition(p1.estimatedRemainingSeconds != nil && abs((p1.estimatedRemainingSeconds ?? 0) - 15.0) < 0.5)
+        precondition(p1.formattedRemainingShort == "残 約15秒")
+        precondition(p1.formattedRemainingCompact == "~15s")
+        let p2 = tracker.recordChunk(
+            chunkIndex: 2, chunkCount: 4,
+            processedSec: 50.0, totalSec: 100.0,
+            elapsedSec: 15.0, chunkText: "後半"
+        )
+        precondition(p2.percentCompleted == 50)
+        precondition(tracker.joinedPartialText == "前半後半")
+        print("PASS: progress tracker computes smoothed ETA and accumulates chunk text")
+
+        // Verify LocalHaasWorker streams progress events and recovers partial text on mid-stream crash
+        let fakeWorkerScript = root.appendingPathComponent("fake_progress_worker.py")
+        let fakeScriptBody = """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    audio = req["audio"]
+    rid = req["id"]
+    if audio.endswith("ok.wav"):
+        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 2, "processed_sec": 25.0, "total_sec": 50.0, "elapsed_sec": 2.0, "chunk_text": "一段落"}), flush=True)
+        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 2, "chunk_count": 2, "processed_sec": 50.0, "total_sec": 50.0, "elapsed_sec": 4.0, "chunk_text": "二段落"}), flush=True)
+        print(json.dumps({"id": rid, "text": "一段落二段落。", "punctuation": "applied"}), flush=True)
+    elif audio.endswith("crash.wav"):
+        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 3, "processed_sec": 25.0, "total_sec": 75.0, "elapsed_sec": 2.0, "chunk_text": "途中までの結果"}), flush=True)
+        sys.exit(1)
+"""
+        try fakeScriptBody.write(to: fakeWorkerScript, atomically: true, encoding: .utf8)
+        let progressWorker = LocalHaasWorker(
+            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            scriptURL: fakeWorkerScript,
+            modelsURL: root,
+            warmGracePeriod: .seconds(5),
+            workerIdleTimeoutSeconds: 10
+        )
+        final class ProgressBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var items: [TranscriptionProgress] = []
+            func append(_ p: TranscriptionProgress) { lock.lock(); items.append(p); lock.unlock() }
+        }
+        let box = ProgressBox()
+        let okData = try await progressWorker.transcribe(
+            audioURL: root.appendingPathComponent("ok.wav"),
+            timeout: 10,
+            onProgress: { box.append($0) }
+        )
+        precondition(box.items.count == 2 && box.items[0].percentCompleted == 50 && box.items[1].percentCompleted == 100)
+        precondition(String(data: okData, encoding: .utf8)?.contains("一段落二段落。") == true)
+        print("PASS: worker streams progress events before returning final result")
+
+        do {
+            _ = try await progressWorker.transcribe(
+                audioURL: root.appendingPathComponent("crash.wav"),
+                timeout: 10
+            )
+            fatalError("Mid-stream crash must throw partialTranscriptionFailed")
+        } catch let LocalHaasError.partialTranscriptionFailed(partialText, completed, total, _) {
+            precondition(partialText == "途中までの結果" && completed == 1 && total == 3)
+            print("PASS: mid-stream worker crash preserves received partial text")
+        }
+        await progressWorker.shutdown()
+
         if CommandLine.arguments.count >= 4 {
             let runtimePath = URL(fileURLWithPath: CommandLine.arguments[1])
             let models = URL(fileURLWithPath: CommandLine.arguments[2])

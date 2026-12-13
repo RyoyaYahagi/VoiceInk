@@ -7,9 +7,19 @@ protocol TranscriptionSession: AnyObject {
         vocabulary: RecordingVocabulary
     ) async throws -> ((Data) -> Void)?
 
-    func transcribe(audioURL: URL, vocabulary: RecordingVocabulary) async throws -> String
+    func transcribe(
+        audioURL: URL,
+        vocabulary: RecordingVocabulary,
+        onProgress: (@Sendable (TranscriptionProgress) -> Void)?
+    ) async throws -> String
 
     func cancel()
+}
+
+extension TranscriptionSession {
+    func transcribe(audioURL: URL, vocabulary: RecordingVocabulary) async throws -> String {
+        try await transcribe(audioURL: audioURL, vocabulary: vocabulary, onProgress: nil)
+    }
 }
 
 @MainActor
@@ -31,12 +41,18 @@ final class FileTranscriptionSession: TranscriptionSession {
         return nil
     }
 
-    func transcribe(audioURL: URL, vocabulary: RecordingVocabulary) async throws -> String {
+    func transcribe(
+        audioURL: URL,
+        vocabulary: RecordingVocabulary,
+        onProgress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> String {
         guard let model else {
             throw VoiceInkEngineError.transcriptionFailed
         }
         return try await service.transcribe(
-            audioURL: audioURL, model: model, context: context.withVocabulary(vocabulary)
+            audioURL: audioURL,
+            model: model,
+            context: context.withVocabulary(vocabulary).withProgress(onProgress)
         )
     }
 

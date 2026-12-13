@@ -15,6 +15,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
     }
     @Published var shouldCancelRecording = false
     @Published var partialTranscript: String = ""
+    @Published var transcriptionProgress: TranscriptionProgress? = nil
     var currentSession: TranscriptionSession?
     var activeRecordingStartID: UUID?
     var recordingSpeechGate: RecordingSpeechGate?
@@ -82,6 +83,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
             }
             activeRecordingStartID = nil
             partialTranscript = ""
+            transcriptionProgress = nil
             recordingState = .transcribing
             let stoppingGate = recordingSpeechGate
             let stoppingFile = recordedFile
@@ -320,6 +322,15 @@ class VoiceInkEngine: NSObject, ObservableObject {
             onStateChange: { [weak self] state in
                 guard let self, self.activePipelineTranscriptionID == transcriptionID else { return }
                 self.recordingState = state
+                if state != .transcribing {
+                    self.transcriptionProgress = nil
+                }
+            },
+            onProgress: { [weak self] progress in
+                Task { @MainActor in
+                    guard let self, self.activePipelineTranscriptionID == transcriptionID else { return }
+                    self.transcriptionProgress = progress
+                }
             },
             shouldCancel: shouldCancel,
             onCancel: { [weak self, session] in
@@ -341,6 +352,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         guard activePipelineTranscriptionID == transcriptionID else { return }
 
         activePipelineTranscriptionID = nil
+        transcriptionProgress = nil
         currentSession = nil
         recordedFile = nil
         shouldCancelRecording = false
@@ -368,6 +380,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
             }
         case .idle, .busy:
             partialTranscript = ""
+            transcriptionProgress = nil
             shouldCancelRecording = false
             recordingState = .idle
         }
