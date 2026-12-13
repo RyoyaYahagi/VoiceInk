@@ -6,6 +6,30 @@ import os
 struct RecordingVocabulary: Sendable {
     private static let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "VocabularyCorrection")
 
+    private final class MatcherCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedTerms: [String]?
+        private var cachedMatcher: PhoneticVocabularyMatcher?
+
+        func matcher(for terms: [String]) -> PhoneticVocabularyMatcher {
+            lock.lock()
+            if cachedTerms == terms, let cachedMatcher {
+                lock.unlock()
+                return cachedMatcher
+            }
+            lock.unlock()
+
+            let rebuilt = PhoneticVocabularyMatcher(vocabulary: terms)
+            lock.lock()
+            cachedTerms = terms
+            cachedMatcher = rebuilt
+            lock.unlock()
+            return rebuilt
+        }
+    }
+
+    private static let matcherCache = MatcherCache()
+
     let terms: [String]
 
     init(savedTerms: [String] = [], screenNames: [String] = []) {
@@ -43,7 +67,7 @@ struct RecordingVocabulary: Sendable {
         let correction = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let started = Date()
-            let output = PhoneticVocabularyMatcher(vocabulary: vocabulary).correct(text)
+            let output = Self.matcherCache.matcher(for: vocabulary).correct(text)
             try Task.checkCancellation()
             Self.logger.debug(
                 "Phonetic correction changed=\(output != text, privacy: .public) terms=\(vocabulary.count, privacy: .public) elapsed=\(Date().timeIntervalSince(started), format: .fixed(precision: 3), privacy: .public)s"

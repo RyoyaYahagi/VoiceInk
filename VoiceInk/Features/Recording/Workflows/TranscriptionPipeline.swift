@@ -95,10 +95,7 @@ class TranscriptionPipeline {
             text = WordReplacementService.shared.applyReplacements(to: text, using: modelContext)
             let cleanedText = text
 
-            let actualDuration = await AudioFileMetadata.duration(for: audioURL)
-
             transcription.text = cleanedText
-            transcription.duration = actualDuration
             transcription.transcriptionModelName = result.modelName
             transcription.transcriptionDuration = transcriptionDuration
             finalText = cleanedText
@@ -108,10 +105,8 @@ class TranscriptionPipeline {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let replaced = WordReplacementService.shared.applyReplacements(to: filtered, using: modelContext)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let actualDuration = await AudioFileMetadata.duration(for: audioURL)
             if !replaced.isEmpty {
                 transcription.text = replaced
-                transcription.duration = actualDuration
                 transcription.transcriptionModelName = model.displayName
                 transcription.transcriptionDuration = Date().timeIntervalSince(transcriptionStart)
                 transcription.transcriptionStatus = TranscriptionStatus.partial.rawValue
@@ -133,6 +128,14 @@ class TranscriptionPipeline {
 
         func saveTranscriptionAndPostCompletion() async {
             var didInsertSessionMetric = false
+
+            // Defer AVURLAsset duration probing until after paste delivery; delivery does not consume duration.
+            if transcription.duration <= 0,
+               transcription.transcriptionStatus == TranscriptionStatus.completed.rawValue
+                || transcription.transcriptionStatus == TranscriptionStatus.partial.rawValue
+            {
+                transcription.duration = await AudioFileMetadata.duration(for: audioURL)
+            }
 
             if transcription.transcriptionStatus == TranscriptionStatus.completed.rawValue {
                 do {

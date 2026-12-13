@@ -16,6 +16,7 @@ final class LocalHaasRuntime: ObservableObject {
     private var verifiedThisLaunch = false
     private var installTask: Task<Void, Error>?
     private var preverifyTask: Task<Void, Never>?
+    private var prewarmTask: Task<Void, Never>?
 
     init(
         runtimeURL: URL? = nil,
@@ -101,12 +102,38 @@ final class LocalHaasRuntime: ObservableObject {
         }
     }
 
+    /// Spawns or refreshes the warm worker in the background when verified models are already present.
+    /// Never initiates downloads or mutates UI error state.
+    func prewarmIfReady() {
+        guard hasBundledRuntime, !isDownloading, installTask == nil else { return }
+        if isReady && verifiedThisLaunch {
+            let worker = self.worker
+            prewarmTask?.cancel()
+            prewarmTask = Task {
+                await worker.prewarm()
+            }
+            return
+        }
+        guard let pendingPreverify = preverifyTask else { return }
+        prewarmTask?.cancel()
+        prewarmTask = Task { @MainActor [weak self] in
+            await pendingPreverify.value
+            guard let self, !Task.isCancelled,
+                  self.hasBundledRuntime, !self.isDownloading,
+                  self.isReady, self.verifiedThisLaunch
+            else { return }
+            await self.worker.prewarm()
+        }
+    }
+
     func cancelDownload() { installTask?.cancel() }
 
     func stopAll() {
         cancelDownload()
         preverifyTask?.cancel()
         preverifyTask = nil
+        prewarmTask?.cancel()
+        prewarmTask = nil
         worker.terminateImmediately()
     }
 
