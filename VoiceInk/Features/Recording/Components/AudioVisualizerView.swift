@@ -83,6 +83,8 @@ struct ProcessingStatusDisplay: View {
 
     let mode: Mode
     let color: Color
+    var progress: TranscriptionProgress? = nil
+    var compact: Bool = false
 
     private var label: LocalizedStringKey {
         switch mode {
@@ -98,16 +100,49 @@ struct ProcessingStatusDisplay: View {
         }
     }
 
-    var body: some View {
-        VStack(spacing: 4) {
-            Text(label)
-                .foregroundColor(color)
-                .font(.system(size: 11, weight: .medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-
-            ProgressAnimation(color: color, animationSpeed: animationSpeed)
+    private func progressHeader(for progress: TranscriptionProgress) -> String {
+        let percent = "\(progress.percentCompleted)%"
+        let eta = compact ? progress.formattedRemainingCompact : progress.formattedRemainingShort
+        if let eta {
+            return compact ? "\(percent) · \(eta)" : "\(percent) ・ \(eta)"
         }
-        .frame(height: 28)  // matches AudioVisualizer maxHeight to prevent layout shift
+        return percent
+    }
+
+    var body: some View {
+        if mode == .transcribing, let progress, progress.isLongAudio {
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(progressHeader(for: progress))
+                    .foregroundColor(color)
+                    .font(.system(size: compact ? 10 : 11, weight: .medium).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                GeometryReader { proxy in
+                    let fillWidth = max(4, proxy.size.width * progress.fractionCompleted)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(color.opacity(0.22))
+                        Capsule()
+                            .fill(color.opacity(0.9))
+                            .frame(width: min(proxy.size.width, fillWidth))
+                    }
+                }
+                .frame(width: compact ? 76 : 132, height: 3.5)
+                .animation(.easeOut(duration: 0.25), value: progress.fractionCompleted)
+            }
+            .frame(height: 28)
+        } else {
+            VStack(spacing: 4) {
+                Text(label)
+                    .foregroundColor(color)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+
+                ProgressAnimation(color: color, animationSpeed: animationSpeed)
+            }
+            .frame(height: 28)  // matches AudioVisualizer maxHeight to prevent layout shift
+        }
     }
 }

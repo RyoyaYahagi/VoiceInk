@@ -100,20 +100,9 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
                 notchWindowManager = NotchWindowManager(
                     engine: engine,
                     recorder: recorder,
-                    assistantSession: engine.assistantSession,
                     onRecordButtonTapped: { [weak self] in
                         Task { @MainActor in
                             await self?.toggleRecorderPanel()
-                        }
-                    },
-                    onCloseTapped: { [weak self] in
-                        Task { @MainActor in
-                            await self?.dismissRecorderPanel()
-                        }
-                    },
-                    onAssistantFollowUp: { [weak engine] text in
-                        Task { @MainActor in
-                            await engine?.sendAssistantFollowUp(text)
                         }
                     }
                 )
@@ -124,20 +113,9 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
                 miniWindowManager = MiniWindowManager(
                     engine: engine,
                     recorder: recorder,
-                    assistantSession: engine.assistantSession,
                     onRecordButtonTapped: { [weak self] in
                         Task { @MainActor in
                             await self?.toggleRecorderPanel()
-                        }
-                    },
-                    onCloseTapped: { [weak self] in
-                        Task { @MainActor in
-                            await self?.dismissRecorderPanel()
-                        }
-                    },
-                    onAssistantFollowUp: { [weak engine] text in
-                        Task { @MainActor in
-                            await engine?.sendAssistantFollowUp(text)
                         }
                     }
                 )
@@ -148,9 +126,6 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
         if shown {
             logger.notice("Showed recorder panel style=\(self.recorderPanelStyle.rawValue, privacy: .public)")
         } else {
-            // Only reachable with no screens at all. Recording still works, so the session is
-            // left running rather than cancelled, but it runs without any UI — say so loudly,
-            // because this is exactly the symptom users report.
             logger.error("Recorder panel could not be shown style=\(self.recorderPanelStyle.rawValue, privacy: .public) screens=\(NSScreen.screens.count, privacy: .public)")
         }
     }
@@ -168,14 +143,6 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
 
     // MARK: - Panel Invalidation
 
-    /// Recorder panels must not outlive a sleep/wake cycle or a display reconfiguration.
-    ///
-    /// Drop any hidden panels after a display change. During an active session, refresh
-    /// geometry on the retained display, choosing another only if that display disappears.
-    ///
-    /// `didChangeScreenParameters` fires several times per reconfiguration and displays need a
-    /// moment to settle afterwards, so the work is debounced and re-armed on every event
-    /// instead of guessing a single settle delay.
     private func invalidatePanels(reason: String) {
         panelInvalidationTask?.cancel()
         panelInvalidationTask = Task { @MainActor [weak self] in
@@ -220,30 +187,20 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
 
     // MARK: - Recorder Panel Management
 
-    func toggleRecorderPanel(modeId: UUID? = nil) async {
+    func toggleRecorderPanel() async {
         guard let engine = engine else {
             ShortcutDiagnostics.error("recorder-toggle result=rejected reason=engine-unavailable")
             return
         }
-        ShortcutDiagnostics.notice("recorder-toggle state=\(engine.recordingState) visible=\(isRecorderPanelVisible) modeID=\(modeId?.uuidString ?? "none") followUpAvailable=\(engine.assistantSession.canSendFollowUp)")
+        ShortcutDiagnostics.notice("recorder-toggle state=\(engine.recordingState) visible=\(isRecorderPanelVisible)")
 
         if isRecorderPanelVisible {
             switch engine.recordingState {
             case .recording:
-                await engine.toggleRecord(modeId: modeId)
+                await engine.toggleRecord()
             case .starting, .transcribing, .enhancing:
                 await cancelRecording()
-            case .idle:
-                if engine.assistantSession.canSendFollowUp {
-                    SoundManager.shared.playStartSound()
-                    await engine.toggleRecord(
-                        modeId: modeId,
-                        isAssistantFollowUp: true
-                    )
-                } else {
-                    await dismissRecorderPanel()
-                }
-            case .busy:
+            case .idle, .busy:
                 await dismissRecorderPanel()
             }
         } else {
@@ -254,7 +211,7 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
             }
             SoundManager.shared.playStartSound()
             isRecorderPanelVisible = true
-            await engine.toggleRecord(modeId: modeId)
+            await engine.toggleRecord()
         }
     }
 
@@ -302,7 +259,7 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
     }
 
     func dismissRecorderPanel() async {
-        guard let engine = engine else { return }
+        guard engine != nil else { return }
 
         // isRecorderPanelVisible の didSet が hideRecorderPanel() を呼ぶため二重閉鎖を防ぐ。
         if isRecorderPanelVisible {
@@ -310,7 +267,6 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
         } else {
             hideRecorderPanel()
         }
-        engine.assistantSession.reset()
     }
 
     func resetOnLaunch() async {
@@ -322,7 +278,6 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
         } else {
             hideRecorderPanel()
         }
-        engine.assistantSession.reset()
     }
 
     func cancelRecording() async {

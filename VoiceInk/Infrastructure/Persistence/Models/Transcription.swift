@@ -4,6 +4,7 @@ import SwiftData
 enum TranscriptionStatus: String, Codable {
     case pending
     case completed
+    case partial
     case failed
     case canceled
 }

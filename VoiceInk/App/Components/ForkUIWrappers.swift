@@ -1,28 +1,9 @@
 import SwiftData
 import SwiftUI
 
-// 上流の UI ファイル側への差し込みを 1〜数行に圧縮し、将来のマージ競合を抑えるため、
-// フォーク固有の UI ブロックと ViewModifier をこのファイルへ集約する。
-
 struct ForkSettingsSections: View {
     var body: some View {
-        Group {
-            LocalRecoverySettingsView()
-            DictionaryAutomaticBackupSettings()
-            Section {
-                ProviderUsageView()
-                EstimatedCostView()
-            }
-        }
-    }
-}
-
-struct ForkDashboardUsageSummary: View {
-    var body: some View {
-        Group {
-            ProviderUsageView()
-            EstimatedCostView()
-        }
+        DictionaryAutomaticBackupSettings()
     }
 }
 
@@ -99,18 +80,5 @@ extension View {
                 onDelete: onDelete
             )
         )
-    }
-}
-
-struct ForkCustomProviderHeader: View {
-    var body: some View {
-        LocalHaasSetupCard()
-    }
-}
-
-extension CustomProviderManagementView {
-    // Local HaaS の組み込みエントリは専用カードで管理するため、手動カスタム一覧から除外する。
-    var forkEditableTranscriptionModels: [CustomCloudModel] {
-        customModelManager.customModels.filter { $0.id != LocalHaasSettings.modelID }
     }
 }

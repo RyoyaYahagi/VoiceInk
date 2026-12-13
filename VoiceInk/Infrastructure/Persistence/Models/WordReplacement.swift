@@ -15,7 +15,7 @@ final class WordReplacement {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .precomposedStringWithCanonicalMapping
         self.dateAdded = dateAdded
-        // Keep this persisted field for store and CloudKit compatibility; every rule remains active.
+        // Keep this persisted field for local store compatibility; every rule remains active.
         self.isEnabled = true
     }
 }

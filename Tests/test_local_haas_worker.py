@@ -130,6 +130,16 @@ def make_fake_ort(version: str = '1.20.0'):
     return ort, records
 
 
+
+def write_silent_pcm16_wav(path: Path, seconds: int, rate: int = 16000) -> None:
+    import wave
+    with wave.open(str(path), 'wb') as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(b'\x00\x00' * (seconds * rate))
+
+
 class HorizonPunctuationCacheTests(unittest.TestCase):
     def test_onnx_optimization_cache_threads_and_input_name_cache(self):
         import horizon_punctuation
@@ -197,6 +207,7 @@ SUBPROCESS_HARNESS = textwrap.dedent(
     import atexit
     import ctypes
     import json
+    import os
     from pathlib import Path
     import sys
     import types
@@ -266,8 +277,11 @@ SUBPROCESS_HARNESS = textwrap.dedent(
         def _transcribe(self, req_ptr):
             counts['transcribe'] += 1
             idx = min(self._call_index, len(responses) - 1)
-            self._current_text = responses[idx].encode('utf-8')
+            value = responses[idx]
             self._call_index += 1
+            if value == '__FAIL__':
+                return 1
+            self._current_text = value.encode('utf-8')
             return 0
 
     ctypes.CDLL = FakeCDLL
@@ -313,6 +327,8 @@ SUBPROCESS_HARNESS = textwrap.dedent(
             return [FakeInput('input_ids'), FakeInput('attention_mask')]
 
         def run(self, output_names, feed):
+            if os.environ.get('VOICEINK_TEST_FAIL_PUNCTUATOR') == '1':
+                raise RuntimeError('Punctuator failed')
             seq_len = feed['input_ids'].shape[1]
             logits = np.zeros((1, seq_len, 3), dtype=np.float32)
             logits[:, :, 0] = 1.0
@@ -341,7 +357,10 @@ SUBPROCESS_HARNESS = textwrap.dedent(
 
 
 class TranscribeWorkerTests(unittest.TestCase):
-    def _spawn(self, state_file: Path, responses: list[str], cli_args: list[str]):
+    def _spawn(self, state_file: Path, responses: list[str], cli_args: list[str], env_extra: dict[str, str] | None = None):
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
         return subprocess.Popen(
             [
                 sys.executable,
@@ -356,6 +375,7 @@ class TranscribeWorkerTests(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
 
     def _cleanup_proc(self, proc: subprocess.Popen):
@@ -479,6 +499,141 @@ class TranscribeWorkerTests(unittest.TestCase):
                 self.assertEqual(counts['model_load'], 1)
                 self.assertEqual(counts['model_free'], 1)
                 self.assertEqual(counts['punctuator_init'], 0)
+            finally:
+                self._cleanup_proc(proc)
+
+
+    def test_split_audio_chunks_keeps_short_audio_single_and_splits_long_audio_at_quiet_boundary(self):
+        import numpy as np
+        import transcribe
+
+        rate = 16000
+        short_samples = np.ones(20 * rate, dtype=np.float32) * 0.2
+        self.assertEqual(transcribe.split_audio_chunks(short_samples, rate), [(0, 20 * rate)])
+
+        long_samples = np.ones(60 * rate, dtype=np.float32) * 0.3
+        # Carve quiet dips near 24.5s and 49.5s so quiet-boundary snapping picks them.
+        long_samples[int(24.4 * rate):int(24.6 * rate)] = 0.0
+        long_samples[int(49.4 * rate):int(49.6 * rate)] = 0.0
+        chunks = transcribe.split_audio_chunks(long_samples, rate)
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertEqual(chunks[0][0], 0)
+        self.assertEqual(chunks[-1][1], long_samples.size)
+        for prev, nxt in zip(chunks, chunks[1:]):
+            self.assertEqual(prev[1], nxt[0])
+        self.assertAlmostEqual(chunks[0][1] / rate, 24.5, delta=0.25)
+
+    def test_worker_emits_progress_events_for_long_audio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fake_horizon_dir(root)
+            wav = root / 'long.wav'
+            write_silent_pcm16_wav(wav, seconds=50)
+            state_file = root / 'state.json'
+
+            proc = self._spawn(
+                state_file,
+                ['最初のチャンク', '二つ目のチャンク'],
+                ['--models', str(root), '--worker', '--idle-timeout', '10'],
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({'id': 'long1', 'audio': str(wav)}) + '\n')
+                proc.stdin.flush()
+
+                events = []
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, msg=f'worker closed early: {proc.stderr.read() if proc.stderr else ""}')
+                    msg = json.loads(line)
+                    events.append(msg)
+                    if msg.get('type') != 'progress':
+                        break
+
+                progress_events = [e for e in events if e.get('type') == 'progress']
+                final = events[-1]
+                self.assertEqual(len(progress_events), 2)
+                self.assertEqual(progress_events[0]['id'], 'long1')
+                self.assertEqual(progress_events[0]['chunk_index'], 1)
+                self.assertEqual(progress_events[0]['chunk_count'], 2)
+                self.assertEqual(progress_events[0]['chunk_text'], '最初のチャンク')
+                self.assertEqual(progress_events[1]['chunk_index'], 2)
+                self.assertEqual(progress_events[1]['chunk_text'], '二つ目のチャンク')
+                self.assertAlmostEqual(progress_events[1]['processed_sec'], 50.0, delta=0.1)
+                self.assertEqual(final['id'], 'long1')
+                self.assertEqual(final['text'], '最初のチャンク二つ目のチャンク。')
+                self.assertEqual(final['punctuation'], 'applied')
+                proc.stdin.close()
+                proc.wait(timeout=3)
+            finally:
+                self._cleanup_proc(proc)
+
+    def test_worker_returns_partial_text_when_later_chunk_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fake_horizon_dir(root)
+            wav = root / 'long_fail.wav'
+            write_silent_pcm16_wav(wav, seconds=50)
+            state_file = root / 'state.json'
+
+            proc = self._spawn(
+                state_file,
+                ['前半のテキスト', '__FAIL__'],
+                ['--models', str(root), '--worker', '--idle-timeout', '10'],
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({'id': 'fail1', 'audio': str(wav)}) + '\n')
+                proc.stdin.flush()
+
+                events = []
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line)
+                    msg = json.loads(line)
+                    events.append(msg)
+                    if msg.get('type') != 'progress':
+                        break
+
+                progress_events = [e for e in events if e.get('type') == 'progress']
+                final = events[-1]
+                self.assertEqual(len(progress_events), 1)
+                self.assertEqual(final['id'], 'fail1')
+                self.assertEqual(final['error'], 'RuntimeError')
+                self.assertEqual(final['partial_text'], '前半のテキスト')
+                self.assertEqual(final['completed_chunks'], 1)
+                self.assertEqual(final['chunk_count'], 2)
+                proc.stdin.close()
+                proc.wait(timeout=3)
+            finally:
+                self._cleanup_proc(proc)
+
+    def test_worker_returns_partial_text_when_punctuator_fails_after_asr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fake_horizon_dir(root)
+            wav = root / 'punct_fail.wav'
+            write_pcm16_wav(wav)
+            state_file = root / 'state.json'
+
+            proc = self._spawn(
+                state_file,
+                ['句読点前のテキスト'],
+                ['--models', str(root), '--worker', '--idle-timeout', '10'],
+                env_extra={'VOICEINK_TEST_FAIL_PUNCTUATOR': '1'},
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({'id': 'pfail1', 'audio': str(wav)}) + '\n')
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                self.assertTrue(line)
+                final = json.loads(line)
+                self.assertEqual(final['id'], 'pfail1')
+                self.assertEqual(final['error'], 'RuntimeError')
+                self.assertEqual(final['partial_text'], '句読点前のテキスト')
+                proc.stdin.close()
+                proc.wait(timeout=3)
             finally:
                 self._cleanup_proc(proc)
 

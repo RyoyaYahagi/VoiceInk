@@ -2,15 +2,9 @@ import OSLog
 import SwiftUI
 
 enum ViewType: String, CaseIterable, Identifiable {
-    case dashboard = "Dashboard"
-    case modes = "Modes"
-    case models = "AI Models"
-    case transcribeAudio = "Transcribe Audio"
     case history = "History"
-    case audio = "Audio"
     case dictionary = "Dictionary"
     case settings = "Settings"
-    case license = "VoiceInk Pro"
 
     var id: String { rawValue }
 }
@@ -18,7 +12,7 @@ enum ViewType: String, CaseIterable, Identifiable {
 final class MainWindowNavigation: ObservableObject {
     static let shared = MainWindowNavigation()
 
-    @Published var selectedView: ViewType = .dashboard
+    @Published var selectedView: ViewType = .history
     @Published var dictionarySettingsRequested = false
 
     private init() {}
@@ -91,24 +85,12 @@ struct ContentView: View {
     @ViewBuilder
     private func detailView(for viewType: ViewType) -> some View {
         switch viewType {
-        case .dashboard:
-            DashboardView()
-        case .models:
-            ModelManagementView()
-        case .transcribeAudio:
-            AudioTranscribeView()
         case .history:
             HistoryView()
-        case .audio:
-            AudioSetupView()
         case .dictionary:
             DictionarySettingsView()
-        case .modes:
-            ModeView()
         case .settings:
             SettingsView()
-        case .license:
-            LicenseManagementView()
         }
     }
 }

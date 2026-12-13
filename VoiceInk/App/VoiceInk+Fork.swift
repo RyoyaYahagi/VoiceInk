@@ -33,7 +33,6 @@ extension VoiceInkApp {
     }
 
     static func startForkDictionaryMaintenance(container: ModelContainer) {
-        DictionarySyncMaintenance.shared.start(container: container)
         DictionaryAutomaticBackup.shared.start(context: container.mainContext)
     }
 }

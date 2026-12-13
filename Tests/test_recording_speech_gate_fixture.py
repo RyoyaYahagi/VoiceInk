@@ -47,10 +47,11 @@ class RecordingSpeechGateFixtureTests(unittest.TestCase):
         text = HARNESS_SWIFT.read_text(encoding="utf-8")
         self.assertIn("file.length > 0", text)
 
-    def test_speech_gate_drains_preload_and_frees_context_before_exit(self) -> None:
+    def test_speech_gate_uses_pure_swift_vad_and_keeps_lifecycle_api(self) -> None:
         gate_text = GATE_SWIFT.read_text(encoding="utf-8")
+        self.assertNotIn("import whisper", gate_text)
+        self.assertRegex(gate_text, r"static\s+func\s+preload\s*\(\s*\)")
         self.assertRegex(gate_text, r"static\s+func\s+shutdown\s*\(\s*\)\s+async")
-        self.assertIn("releaseContext()", gate_text)
         harness_text = HARNESS_SWIFT.read_text(encoding="utf-8")
         self.assertIn("await RecordingSpeechGate.shutdown()", harness_text)
 

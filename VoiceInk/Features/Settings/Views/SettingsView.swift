@@ -4,15 +4,11 @@ import SwiftUI
 
 @MainActor
 struct SettingsView: View {
-    @EnvironmentObject private var updaterViewModel: UpdaterViewModel
     @EnvironmentObject private var menuBarManager: MenuBarManager
     @EnvironmentObject private var recordingShortcutManager: RecordingShortcutManager
     @EnvironmentObject private var recorderUIManager: RecorderUIManager
     @ObservedObject private var launchAtLoginManager = LaunchAtLoginManager.shared
     @AppStorage(OnboardingSettings.completedV2Key) private var hasCompletedOnboardingV2 = true
-    #if !LOCAL_BUILD
-    @AppStorage("enableAnnouncements") private var enableAnnouncements = true
-    #endif
     @AppStorage("restoreClipboardAfterPaste") private var restoreClipboardAfterPaste = true
     @AppStorage("clipboardRestoreDelay") private var clipboardRestoreDelay = 2.0
     @AppStorage(SmartPunctuation.settingsKey) private var smartPunctuationEnabled = false
@@ -21,7 +17,6 @@ struct SettingsView: View {
         .system
     @AppStorage(AppLanguagePreference.userDefaultsKey) private var appLanguagePreference = AppLanguagePreference
         .systemValue
-    @AppStorage(RecorderDisplaySettingsKeys.showLiveTranscript) private var showLiveTranscript = true
     @AppStorage(FinishAndSendSettings.key) private var finishAndSendKey = FinishAndSendKey.none.rawValue
     @State private var showResetOnboardingAlert = false
     @State private var showLanguageRestartAlert = false
@@ -31,7 +26,14 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section("Local Transcription") {
+                LocalHaasSetupCard()
+            }
+
+            AudioSetupView(embeddedInForm: true)
+
             ForkSettingsSections()
+
             Section {
                 LabeledContent("Primary Shortcut") {
                     HStack(spacing: 8) {
@@ -80,15 +82,8 @@ struct SettingsView: View {
             }
 
             Section("Additional Shortcuts") {
-                LabeledContent("Paste Last Transcription (Original)") {
+                LabeledContent("Paste Last Transcription") {
                     ShortcutRecorder(action: .pasteLastTranscription) {
-                        recordingShortcutManager.updateShortcutStatus()
-                    }
-                    .controlSize(.small)
-                }
-
-                LabeledContent("Paste Last Transcription (Enhanced)") {
-                    ShortcutRecorder(action: .pasteLastEnhancement) {
                         recordingShortcutManager.updateShortcutStatus()
                     }
                     .controlSize(.small)
@@ -128,7 +123,6 @@ struct SettingsView: View {
                         )
                     }
                 }
-
             }
 
             Section("Pasting") {
@@ -225,13 +219,6 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.menu)
-
-                Toggle(isOn: $showLiveTranscript) {
-                    HStack(spacing: 4) {
-                        Text("Live Text Display")
-                        InfoTip("Shows live text while recording with realtime models.")
-                    }
-                }
             }
 
             Section("General") {
@@ -245,26 +232,6 @@ struct SettingsView: View {
                     )
                 )
                 .disabled(launchAtLoginManager.isUpdating)
-
-                Toggle(
-                    "Automatically Check for Updates",
-                    isOn: Binding(
-                        get: { updaterViewModel.automaticallyChecksForUpdates },
-                        set: { updaterViewModel.setAutomaticallyChecksForUpdates($0) }
-                    ))
-                    .help("Checks for updates in the background while VoiceInk is running.")
-
-                #if !LOCAL_BUILD
-                    // 個人ビルドでは上流告知通信を停止しているため設定トグルも表示しない。
-                    Toggle("Show Announcements", isOn: $enableAnnouncements)
-                        .onChange(of: enableAnnouncements) { _, newValue in
-                            if newValue {
-                                AnnouncementsService.shared.start()
-                            } else {
-                                AnnouncementsService.shared.stop()
-                            }
-                        }
-                #endif
 
                 Button("Reset Onboarding") {
                     showResetOnboardingAlert = true
@@ -321,8 +288,6 @@ struct SettingsView: View {
 @MainActor
 private struct SettingsBackupSection: View {
     @Environment(\.modelContext) private var modelContext
-    @EnvironmentObject private var transcriptionModelManager: TranscriptionModelManager
-    @EnvironmentObject private var enhancementService: AIEnhancementService
     let recordingShortcutManager: RecordingShortcutManager
     let menuBarManager: MenuBarManager
     let recorderUIManager: RecorderUIManager
@@ -334,7 +299,6 @@ private struct SettingsBackupSection: View {
                 Button("Export") {
                     Task {
                         await ImportExportService.shared.exportSettings(
-                            enhancementService: enhancementService,
                             recordingShortcutManager: recordingShortcutManager,
                             menuBarManager: menuBarManager,
                             mediaController: MediaController.shared,
@@ -353,14 +317,12 @@ private struct SettingsBackupSection: View {
                     Task { @MainActor in
                         defer { isImportingSettings = false }
                         await ImportExportService.shared.importSettings(
-                            enhancementService: enhancementService,
                             recordingShortcutManager: recordingShortcutManager,
                             menuBarManager: menuBarManager,
                             mediaController: MediaController.shared,
                             playbackController: PlaybackController.shared,
                             recorderUIManager: recorderUIManager,
-                            modelContext: modelContext,
-                            transcriptionModelManager: transcriptionModelManager
+                            modelContext: modelContext
                         )
                     }
                 }

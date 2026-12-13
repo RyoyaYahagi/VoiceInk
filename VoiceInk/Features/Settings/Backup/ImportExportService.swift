@@ -11,7 +11,7 @@ private final class BackupOptions: NSObject {
     private let categoryButtons: [BackupCategory: NSButton]
 
     override init() {
-        self.view = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 188))
+        self.view = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 120))
         self.allButton = NSButton(radioButtonWithTitle: String(localized: "All"), target: nil, action: nil)
         self.individualButton = NSButton(
             radioButtonWithTitle: String(localized: "Individual categories"), target: nil, action: nil)
@@ -118,32 +118,21 @@ class ImportExportService {
 
     @MainActor
     func exportSettings(
-        enhancementService: AIEnhancementService, recordingShortcutManager: RecordingShortcutManager,
-        menuBarManager: MenuBarManager, mediaController: MediaController, playbackController: PlaybackController,
-        recorderUIManager: RecorderUIManager, modelContext: ModelContext
+        recordingShortcutManager: RecordingShortcutManager,
+        menuBarManager: MenuBarManager,
+        mediaController: MediaController,
+        playbackController: PlaybackController,
+        recorderUIManager: RecorderUIManager,
+        modelContext: ModelContext
     ) async {
-        let modeManager = ModeManager.shared
-        let emojiManager = EmojiManager.shared
         let launchAtLoginEnabled = await LaunchAtLoginManager.shared.currentEnabledStatus()
 
-        let modeConfigs = modeManager.configurations
-        let modeShortcuts = Dictionary(
-            uniqueKeysWithValues: modeConfigs.compactMap { config -> (String, ShortcutBackup)? in
-                guard let shortcut = ShortcutStore.shortcut(for: .mode(config.id)) else { return nil }
-                return (config.id.uuidString, ShortcutBackup(shortcut))
-            })
-
-        // Export custom models
-        let customModels = CustomCloudModelManager.shared.customModels.map { CustomModelBackup(model: $0) }
-
-        // Fetch vocabulary words from SwiftData
         var exportedDictionaryItems: [WordBackup]? = nil
         let vocabularyDescriptor = FetchDescriptor<VocabularyWord>()
         if let items = try? modelContext.fetch(vocabularyDescriptor), !items.isEmpty {
             exportedDictionaryItems = items.map { WordBackup(word: $0.word) }
         }
 
-        // Fetch word replacements from SwiftData
         var exportedWordReplacements: [String: String]? = nil
         let replacementsDescriptor = FetchDescriptor<WordReplacement>()
         if let replacements = try? modelContext.fetch(replacementsDescriptor), !replacements.isEmpty {
@@ -156,7 +145,6 @@ class ImportExportService {
             secondaryRecordingShortcut: ShortcutStore.shortcut(for: .secondaryRecording).map(ShortcutBackup.init),
             pasteLastTranscriptionShortcut: ShortcutStore.shortcut(for: .pasteLastTranscription).map(
                 ShortcutBackup.init),
-            pasteLastEnhancementShortcut: ShortcutStore.shortcut(for: .pasteLastEnhancement).map(ShortcutBackup.init),
             retryLastTranscriptionShortcut: ShortcutStore.shortcut(for: .retryLastTranscription).map(
                 ShortcutBackup.init),
             cancelRecorderShortcut: ShortcutStore.shortcut(for: .cancelRecorder).map(ShortcutBackup.init),
@@ -177,7 +165,6 @@ class ImportExportService {
                 forKey: CleanupSettingsKeys.transcriptionRetentionMinutes),
             isAudioCleanupEnabled: UserDefaults.standard.bool(forKey: CleanupSettingsKeys.isAudioCleanupEnabled),
             audioRetentionPeriod: UserDefaults.standard.integer(forKey: CleanupSettingsKeys.audioRetentionPeriod),
-
             isSystemMuteEnabled: mediaController.isSystemMuteEnabled,
             isPauseMediaEnabled: playbackController.isPauseMediaEnabled,
             audioResumptionDelay: mediaController.audioResumptionDelay,
@@ -189,20 +176,14 @@ class ImportExportService {
             smartPunctuationEnabled: UserDefaults.standard.bool(forKey: SmartPunctuation.settingsKey),
             finishAndSendKey: FinishAndSendSettings.selectedKey.rawValue,
             isAutoLearnDictionaryEnabled: AutoLearnSettings.isEnabled,
-            autoLearnMinimumCorrections: AutoLearnSettings.minimumCorrections,
-            autoLearnAIReviewMode: AutoLearnSettings.aiReviewMode.rawValue
+            autoLearnMinimumCorrections: AutoLearnSettings.minimumCorrections
         )
 
         let exportedSettings = BackupFile(
             version: currentSettingsVersion,
-            customPrompts: enhancementService.customPrompts,
-            modeConfigs: modeConfigs,
-            modeShortcuts: modeShortcuts.isEmpty ? nil : modeShortcuts,
             vocabularyWords: exportedDictionaryItems,
             wordReplacements: exportedWordReplacements,
-            generalSettings: generalSettingsToExport,
-            customEmojis: emojiManager.customEmojis,
-            customCloudModels: customModels
+            generalSettings: generalSettingsToExport
         )
 
         let encoder = JSONEncoder()
@@ -251,10 +232,12 @@ class ImportExportService {
 
     @MainActor
     func importSettings(
-        enhancementService: AIEnhancementService, recordingShortcutManager: RecordingShortcutManager,
-        menuBarManager: MenuBarManager, mediaController: MediaController, playbackController: PlaybackController,
-        recorderUIManager: RecorderUIManager, modelContext: ModelContext,
-        transcriptionModelManager: TranscriptionModelManager
+        recordingShortcutManager: RecordingShortcutManager,
+        menuBarManager: MenuBarManager,
+        mediaController: MediaController,
+        playbackController: PlaybackController,
+        recorderUIManager: RecorderUIManager,
+        modelContext: ModelContext
     ) async {
         let openPanel = NSOpenPanel()
         openPanel.allowedContentTypes = [UTType.json]
@@ -310,21 +293,18 @@ class ImportExportService {
             try await BackupImporter.apply(
                 backup,
                 categories: selectedCategories,
-                enhancementService: enhancementService,
                 recordingShortcutManager: recordingShortcutManager,
                 menuBarManager: menuBarManager,
                 mediaController: mediaController,
                 playbackController: playbackController,
                 recorderUIManager: recorderUIManager,
-                modelContext: modelContext,
-                transcriptionModelManager: transcriptionModelManager
+                modelContext: modelContext
             )
 
             showImportSuccessAlert(
                 message: String(
                     format: String(localized: "Settings imported successfully from %@.\n\nImported: %@."),
-                    url.lastPathComponent, categorySummary(for: selectedCategories)),
-                needsAPIKeyReminder: needsAPIKeyReminder(for: selectedCategories)
+                    url.lastPathComponent, categorySummary(for: selectedCategories))
             )
         } catch {
             showAlert(
@@ -366,10 +346,6 @@ class ImportExportService {
             .joined(separator: ", ")
     }
 
-    private func needsAPIKeyReminder(for categories: Set<BackupCategory>) -> Bool {
-        !categories.isDisjoint(with: [.prompts, .modes, .customModels])
-    }
-
     private func showAlert(title: String, message: String) {
         DispatchQueue.main.async {
             let alert = NSAlert()
@@ -381,36 +357,16 @@ class ImportExportService {
         }
     }
 
-    private func showImportSuccessAlert(message: String, needsAPIKeyReminder: Bool) {
+    private func showImportSuccessAlert(message: String) {
         DispatchQueue.main.async {
             let alert = NSAlert()
             alert.messageText = String(localized: "Import Successful")
-            var informativeText = message
-            if needsAPIKeyReminder {
-                informativeText +=
-                    "\n\n"
-                    + String(
-                        localized:
-                            "IMPORTANT: If you were using AI enhancement features, please make sure to reconfigure your API keys in the AI Models section."
-                    )
-            }
-            informativeText +=
-                "\n\n" + String(localized: "It is recommended to restart VoiceInk for all changes to take full effect.")
-            alert.informativeText = informativeText
+            alert.informativeText =
+                message + "\n\n"
+                + String(localized: "It is recommended to restart VoiceInk for all changes to take full effect.")
             alert.alertStyle = .informational
             alert.addButton(withTitle: String(localized: "OK"))
-            if needsAPIKeyReminder {
-                alert.addButton(withTitle: String(localized: "Configure API Keys"))
-            }
-
-            let response = alert.runModal()
-            if needsAPIKeyReminder && response == .alertSecondButtonReturn {
-                NotificationCenter.default.post(
-                    name: .navigateToDestination,
-                    object: nil,
-                    userInfo: ["destination": "AI Models"]
-                )
-            }
+            alert.runModal()
         }
     }
 }

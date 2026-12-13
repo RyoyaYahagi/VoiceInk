@@ -22,10 +22,14 @@ AUTO_LEARN_STORAGE_SOURCES=(
 
 LOCAL_HAAS_SOURCES=(
     "$ROOT/VoiceInk/Features/ModelLibrary/Models/TranscriptionModel.swift"
+    "$ROOT/VoiceInk/Features/ModelLibrary/Models/LanguageDictionary.swift"
+    "$ROOT/VoiceInk/Features/Dictionary/Workflows/VocabularyPhonetics.swift"
+    "$ROOT/VoiceInk/Features/Dictionary/Workflows/PhoneticVocabularyMatcher.swift"
+    "$ROOT/VoiceInk/Features/Dictionary/Workflows/RecordingVocabulary.swift"
+    "$ROOT/VoiceInk/Features/Recording/Workflows/TranscriptionService.swift"
     "$ROOT/VoiceInk/App/Configuration/LocalHaasSettings.swift"
-    "$ROOT/VoiceInk/Infrastructure/Providers/Transcription/Cloud/OpenAICompatibleTranscriptionService.swift"
     "$ROOT/VoiceInk/App/Configuration/LocalHaasModelStore.swift"
     "$ROOT/VoiceInk/App/Configuration/LocalHaasProcess.swift"
     "$ROOT/VoiceInk/App/Configuration/LocalHaasRuntime.swift"
-    "$ROOT/Tests/LocalHaasTestSupport.swift"
+    "$ROOT/VoiceInk/Infrastructure/Providers/Transcription/LocalHaas/LocalHaasTranscriptionService.swift"
 )

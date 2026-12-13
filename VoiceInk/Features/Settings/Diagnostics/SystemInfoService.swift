@@ -9,9 +9,6 @@ final class SystemInfoService {
     private init() {}
 
     func getSystemInfoString() -> String {
-        let modeConfigurationInfo = getModeConfigurationInfo(
-            for: ModeManager.shared.currentEffectiveConfiguration
-        )
         let info = """
             === VOICEINK SYSTEM INFORMATION ===
             Generated: \(Self.englishTimestamp())
@@ -19,7 +16,6 @@ final class SystemInfoService {
             APP INFORMATION:
             App Version: \(getAppVersion())
             Build Version: \(getBuildVersion())
-            License Status: \(getLicenseStatus())
 
             OPERATING SYSTEM:
             macOS Version: \(ProcessInfo.processInfo.operatingSystemVersionString)
@@ -30,6 +26,10 @@ final class SystemInfoService {
             Memory: \(getMemoryInfo())
             Architecture: \(getArchitecture())
 
+            TRANSCRIPTION MODEL:
+            Model: \(LocalHaasSettings.model.displayName)
+            Language: \(UserDefaults.standard.string(forKey: "SelectedLanguage") ?? "ja")
+
             AUDIO SETTINGS:
             Input Mode: \(getAudioInputMode())
             Current Audio Device: \(getCurrentAudioDevice())
@@ -38,9 +38,6 @@ final class SystemInfoService {
             HOTKEY SETTINGS:
             Primary Shortcut: \(getPrimaryShortcut())
             Secondary Shortcut: \(getSecondaryShortcut())
-
-            MODE CONFIGURATION:
-            \(modeConfigurationInfo)
 
             UI SETTINGS:
             Hide Dock Icon: \(UserDefaults.standard.bool(forKey: "IsMenuBarOnly"))
@@ -66,7 +63,6 @@ final class SystemInfoService {
 
             PERMISSIONS:
             Accessibility: \(getAccessibilityStatus())
-            Screen Recording: \(getScreenRecordingStatus())
             Microphone: \(getMicrophoneStatus())
             """
 
@@ -81,11 +77,11 @@ final class SystemInfoService {
     }
 
     private func getAppVersion() -> String {
-        return Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
     }
 
     private func getBuildVersion() -> String {
-        return Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown"
     }
 
     private func getMacModel() -> String {
@@ -111,7 +107,7 @@ final class SystemInfoService {
     }
 
     private func getArchitecture() -> String {
-        return SystemArchitecture.current
+        SystemArchitecture.current
     }
 
     private func getAudioInputMode() -> String {
@@ -170,69 +166,8 @@ final class SystemInfoService {
         return "\(shortcut) [\(modeName)]"
     }
 
-    private func getModeConfigurationInfo(for mode: ModeConfig?) -> String {
-        guard let mode else {
-            return "No enabled mode"
-        }
-
-        let model = mode.selectedTranscriptionModelName.flatMap { modelName in
-            TranscriptionModelRegistry.model(forSelectionKey: modelName, in: TranscriptionModelRegistry.models)
-        }
-        let modelDescription = model?.displayName
-            ?? mode.selectedTranscriptionModelName
-            ?? "Not configured"
-        let languageDescription = getModeLanguageDescription(for: mode, model: model)
-        let enhancementDescription = getModeEnhancementDescription(for: mode)
-
-        return """
-            Mode: \(mode.name)
-            Transcription Model: \(modelDescription)
-            Language: \(languageDescription)
-            Enhancement: \(enhancementDescription)
-            """
-    }
-
-    private func getModeLanguageDescription(for mode: ModeConfig, model: (any TranscriptionModel)?) -> String {
-        guard let model else {
-            return mode.selectedLanguage ?? "Not configured"
-        }
-
-        let language = TranscriptionLanguageSupport.validLanguageOrFallback(
-            mode.selectedLanguage,
-            for: model,
-            realtimeEnabled: mode.isRealtimeTranscriptionEnabled
-        )
-        let displayName = TranscriptionLanguageSupport.languages(
-            for: model,
-            realtimeEnabled: mode.isRealtimeTranscriptionEnabled
-        )[language]
-
-        guard let displayName, displayName.caseInsensitiveCompare(language) != .orderedSame else {
-            return language
-        }
-        return "\(displayName) (\(language))"
-    }
-
-    private func getModeEnhancementDescription(for mode: ModeConfig) -> String {
-        guard mode.isAIEnhancementEnabled else {
-            return "Disabled"
-        }
-
-        let configuration = [mode.selectedAIProvider, mode.selectedAIModel]
-            .compactMap { value -> String? in
-                guard let value, !value.isEmpty else { return nil }
-                return value
-            }
-
-        return configuration.isEmpty ? "Enabled (Not configured)" : configuration.joined(separator: " — ")
-    }
-
     private func getAccessibilityStatus() -> String {
-        return AXIsProcessTrusted() ? "Granted" : "Not Granted"
-    }
-
-    private func getScreenRecordingStatus() -> String {
-        return CGPreflightScreenCaptureAccess() ? "Granted" : "Not Granted"
+        AXIsProcessTrusted() ? "Granted" : "Not Granted"
     }
 
     private func getMicrophoneStatus() -> String {
@@ -250,14 +185,9 @@ final class SystemInfoService {
         }
     }
 
-    private func getLicenseStatus() -> String {
-        LicenseViewModel.shared.diagnosticLicenseStatus
-    }
-
     private static func englishTimestamp() -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.string(from: Date())
     }
-
 }

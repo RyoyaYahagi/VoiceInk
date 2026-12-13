@@ -1,5 +1,4 @@
 import SwiftUI
-import Combine
 
 struct AutoLearnSectionHeader: View {
     var body: some View {
@@ -28,17 +27,7 @@ struct DictionarySettingsPanel: View {
     @AppStorage(AutoLearnSettings.minimumCorrectionsKey) private var minimumCorrections = AutoLearnSettings.defaultMinimumCorrections
     @AppStorage(AutoLearnSettings.hasFailureKey) private var hasAutoLearnFailure = false
     @AppStorage(AutoLearnSettings.failureMessageKey) private var autoLearnFailureMessage = ""
-    @AppStorage(AutoLearnSettings.reviewerProviderKey) private var reviewerProvider = ""
-    @AppStorage(AutoLearnSettings.reviewerModelKey) private var reviewerModel = ""
-    @AppStorage(AutoLearnSettings.aiReviewModeKey) private var aiReviewMode = AutoLearnSettings.AIReviewMode.automatic
-    @StateObject private var reviewerAIService = AIService()
     @AppStorage("VoiceInkManualCorrectionHint") private var manualCorrectionHint = true
-    @State private var pendingReviewCount = 0
-    @State private var isBackgroundReviewing = false
-    @State private var isRequestingReview = false
-    @State private var reviewError: String?
-    @State private var reviewCompleted = false
-    @State private var learnedReplacementCount: Int?
     @State private var pendingImport: DictionaryImportPayload?
     @State private var transferAlert: DictionaryTransferAlert?
     @State private var dataHealth = AutoLearnDataHealth()
@@ -47,8 +36,6 @@ struct DictionarySettingsPanel: View {
     @State private var isRepairingData = false
     @State private var showRepairConfirmation = false
     @State private var repairError: String?
-    @State private var reviewerConfigurationDebounceTask: Task<Void, Never>?
-    @State private var hasUnreconciledReviewerConfiguration = false
 
     var body: some View {
         QuickPanelScaffold {
@@ -97,46 +84,10 @@ struct DictionarySettingsPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task {
             await checkAutoLearnData()
-            await refreshPendingReviewState()
-            _ = await reviewerAIService.refreshOllamaAvailability()
-        }
-        .onChange(of: reviewerConfiguration) { _, _ in
-            reviewError = nil
-            reviewCompleted = false
-            reviewerConfigurationDebounceTask?.cancel()
-            hasUnreconciledReviewerConfiguration = true
-            reviewerConfigurationDebounceTask = Task {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled else { return }
-                reconcileReviewerConfiguration()
-            }
-        }
-        .onChange(of: aiReviewMode) { _, _ in
-            reviewError = nil
-            reviewCompleted = false
-            reviewerConfigurationDebounceTask?.cancel()
-            reconcileReviewerConfiguration()
-        }
-        .onDisappear {
-            reviewerConfigurationDebounceTask?.cancel()
-            if hasUnreconciledReviewerConfiguration {
-                reconcileReviewerConfiguration()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .autoLearnReviewStateChanged)
-            .receive(on: RunLoop.main)) { _ in
-            Task { await refreshPendingReviewState() }
-        }
-        .task(id: reviewerProvider) {
-            if let provider = AIProvider(rawValue: reviewerProvider) {
-                await refreshReviewModels(for: provider)
-            }
         }
         .onChange(of: hasAutoLearnFailure) { _, failed in
-            if !failed { reviewError = nil }
-            Task {
-                if failed { await checkAutoLearnData() }
-                await refreshPendingReviewState()
+            if failed {
+                Task { await checkAutoLearnData() }
             }
         }
         .onChange(of: autoLearnFailureMessage) { _, _ in
@@ -148,28 +99,20 @@ struct DictionarySettingsPanel: View {
                 Task { await repairAutoLearnData() }
             }
         } message: {
-            if dataHealth.resetsDismissals {
-                Text("Repair backs up damaged Auto-Learn data and resets it. Saved dictionary entries are kept. Previously dismissed suggestions may appear again.")
-            } else {
-                Text("Repair backs up damaged Auto-Learn data and resets it. Saved dictionary entries are kept.")
-            }
+            Text("Damaged Auto-Learn files will be archived and reset. Your saved dictionary and word replacements will not be affected.")
         }
         .sheet(item: $pendingImport) { payload in
             DictionaryImportPreviewSheet(
                 payload: payload,
-                onCancel: {
-                    pendingImport = nil
-                },
-                onImported: { _ in
-                    pendingImport = nil
-                }
+                onCancel: { pendingImport = nil },
+                onImported: { _ in pendingImport = nil }
             )
         }
         .alert(item: $transferAlert) { alert in
             Alert(
                 title: Text(alert.title),
                 message: Text(alert.message),
-                dismissButton: .cancel(Text("OK"))
+                dismissButton: .default(Text("OK"))
             )
         }
     }
@@ -185,17 +128,7 @@ struct DictionarySettingsPanel: View {
                 }
 
             if isAutoLearnDictionaryEnabled {
-                aiReviewSetup
-                if !reviewerProvider.isEmpty {
-                    Picker("AI review", selection: $aiReviewMode) {
-                        Text("Automatic").tag(AutoLearnSettings.AIReviewMode.automatic)
-                        Text("Manual").tag(AutoLearnSettings.AIReviewMode.manual)
-                    }
-                    pendingReviewControls
-                }
-                if reviewerProvider.isEmpty {
-                    suggestionThresholdPicker
-                }
+                suggestionThresholdPicker
             }
 
             if dataHealth.needsRepair {
@@ -239,168 +172,6 @@ struct DictionarySettingsPanel: View {
                 InfoTip("Increase this number to show fewer suggestions. A suggestion appears only after you make the same correction this many times.")
             }
         }
-    }
-
-    private var isReviewing: Bool { isBackgroundReviewing || isRequestingReview }
-
-    @MainActor
-    @ViewBuilder
-    private var pendingReviewControls: some View {
-        if pendingReviewCount > 0 || isReviewing {
-            LabeledContent("Pending corrections") {
-                HStack {
-                    Text(pendingReviewCount, format: .number)
-                        .monospacedDigit()
-                    if isReviewing {
-                        ProgressView().controlSize(.small)
-                            .accessibilityLabel("Reviewing corrections")
-                    }
-                    Button {
-                        Task { await reviewPendingCorrections() }
-                    } label: {
-                        if hasAutoLearnFailure || reviewError != nil || aiReviewMode == .automatic {
-                            Text("Retry")
-                        } else {
-                            Text("Review")
-                        }
-                    }
-                    .disabled(isReviewing || isRepairingData || dataHealth.needsRepair)
-                }
-            }
-        }
-        if reviewCompleted {
-            if let learnedReplacementCount {
-                if learnedReplacementCount == 0 {
-                    Label("No new replacements learned", systemImage: "checkmark.circle")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Label {
-                        Text("Learned \(learnedReplacementCount) replacements")
-                    } icon: {
-                        Image(systemName: "checkmark.circle")
-                    }
-                    .foregroundStyle(.secondary)
-                }
-            } else {
-                Label("Review complete", systemImage: "checkmark.circle")
-                    .foregroundStyle(.secondary)
-            }
-        }
-        if let reviewError, reviewError != autoLearnFailureMessage {
-            Text(reviewError).foregroundStyle(.red)
-        }
-    }
-
-    @MainActor
-    private func refreshPendingReviewState() async {
-        do {
-            let state = try await AutoLearnService.shared.pendingReviewState()
-            pendingReviewCount = state.count
-            isBackgroundReviewing = state.isReviewing
-        } catch {
-            reviewError = error.localizedDescription
-        }
-    }
-
-    @MainActor
-    private func reviewPendingCorrections() async {
-        guard !isRequestingReview else { return }
-        isRequestingReview = true
-        reviewCompleted = false
-        reviewError = nil
-        defer { isRequestingReview = false }
-        do {
-            let learnedCount = try await AutoLearnService.shared.reviewPendingCorrections()
-            learnedReplacementCount = aiReviewMode == .manual ? learnedCount : nil
-            reviewCompleted = true
-        } catch is CancellationError {
-            // Switching providers or disabling Auto-Learn leaves work queued.
-        } catch {
-            reviewError = error.localizedDescription
-        }
-        await refreshPendingReviewState()
-    }
-
-    @MainActor
-    private func reconcileReviewerConfiguration() {
-        hasUnreconciledReviewerConfiguration = false
-        // Reconciliation must survive cancellation of the debounce task.
-        Task {
-            await AutoLearnService.shared.suggestionThresholdDidChange()
-            await refreshPendingReviewState()
-        }
-    }
-
-    private var reviewerConfiguration: AutoLearnSettings.ReviewerSelection {
-        .init(providerName: reviewerProvider, modelName: reviewerModel)
-    }
-
-    private var reviewProviders: [AIProvider] {
-        reviewerAIService.connectedProviders.filter { $0 != .voiceInkRefine }
-    }
-
-    @ViewBuilder
-    private var aiReviewSetup: some View {
-        Picker("AI setup", selection: reviewProviderSelection) {
-            Text("Local Auto-Learn").tag("")
-            ForEach(reviewProviders, id: \.self) { provider in
-                Text(provider.rawValue).tag(provider.rawValue)
-            }
-            if !reviewerProvider.isEmpty,
-                !reviewProviders.contains(where: { $0.rawValue == reviewerProvider }) {
-                Text("\(reviewerProvider) (unavailable)").tag(reviewerProvider)
-            }
-        }
-        if let provider = AIProvider(rawValue: reviewerProvider), provider != .voiceInkRefine {
-            if provider == .localCLI {
-                LabeledContent("AI Model", value: "Default")
-            } else {
-                EnhancementModelPicker(title: "AI Model", provider: provider,
-                    models: reviewModels(for: provider),
-                    savedCustomModelID: reviewerModel, draftModel: $reviewerModel)
-            }
-            if !reviewProviders.contains(provider) {
-                Text("Connect this provider in AI Models to resume Auto-Learn review.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if provider == .openRouter || provider == .ollama {
-                Button("Refresh Models") {
-                    Task { await refreshReviewModels(for: provider) }
-                }
-            }
-        } else if reviewProviders.isEmpty {
-            Text("Connect a provider in AI Models to enable AI review.")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private var reviewProviderSelection: Binding<String> {
-        Binding(get: { reviewerProvider }, set: { providerName in
-            reviewerModel = AIProvider(rawValue: providerName).map { defaultReviewModel(for: $0) } ?? ""
-            reviewerProvider = providerName
-        })
-    }
-
-    private func defaultReviewModel(for provider: AIProvider) -> String {
-        let selected = reviewerAIService.selectedModel(for: provider)
-        let models = reviewerAIService.availableModels(for: provider)
-        if provider.supportsCustomModelID || provider == .localCLI || models.contains(selected) { return selected }
-        return models.first ?? selected
-    }
-
-    @MainActor
-    private func refreshReviewModels(for provider: AIProvider) async {
-        switch provider {
-        case .ollama: _ = await reviewerAIService.refreshOllamaAvailability()
-        case .openRouter: await reviewerAIService.fetchOpenRouterModels()
-        default: break
-        }
-    }
-
-    private func reviewModels(for provider: AIProvider) -> [String] {
-        var models = reviewerAIService.availableModels(for: provider)
-        if !reviewerModel.isEmpty, !models.contains(reviewerModel) { models.append(reviewerModel) }
-        return models
     }
 
     private func checkAutoLearnData() async {

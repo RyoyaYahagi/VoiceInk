@@ -110,18 +110,41 @@ final class LocalHaasRuntime: ObservableObject {
         worker.terminateImmediately()
     }
 
-    func transcribe(audioURL: URL, timeout: TimeInterval) async throws -> String {
+    func shutdown() async {
+        await worker.shutdown()
+    }
+
+    func transcribe(
+        audioURL: URL,
+        timeout: TimeInterval,
+        onProgress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> String {
         try await prepare()
         try Task.checkCancellation()
-        let data = try await worker.transcribe(audioURL: audioURL, timeout: timeout)
+        let data = try await worker.transcribe(audioURL: audioURL, timeout: timeout, onProgress: onProgress)
         struct Result: Decodable {
             let text: String?
             let punctuation: String?
             let error: String?
+            let partial_text: String?
+            let completed_chunks: Int?
+            let chunk_count: Int?
         }
         let result = try JSONDecoder().decode(Result.self, from: data)
-        guard result.error == nil,
-            let text = result.text,
+        if let errorName = result.error {
+            if let partial = result.partial_text,
+               !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                throw LocalHaasError.partialTranscriptionFailed(
+                    partialText: partial,
+                    completedChunks: result.completed_chunks ?? 0,
+                    totalChunks: result.chunk_count ?? 0,
+                    reason: errorName
+                )
+            }
+            throw LocalHaasError.workerFailed
+        }
+        guard let text = result.text,
             let punctuation = result.punctuation,
             ["applied", "unchanged"].contains(punctuation)
         else { throw LocalHaasError.workerFailed }

@@ -240,6 +240,158 @@ class HorizonPunctuationTests(unittest.TestCase):
         self.assertEqual(punctuator("音声入力テスト"), "音声入力テスト。")
         self.assertEqual(called, ["音声入力テスト"])
 
+    def test_insert_predictions_blocks_mid_katakana_period(self) -> None:
+        text = "ホライゾンを使う"
+        cleaned, positions = horizon_punctuation.prepare(text)
+        # Position 3 is inside the katakana word "ホライ|ゾン".
+        result = horizon_punctuation.insert_predictions(
+            text, cleaned, positions, {3: ".", len(cleaned): "."}
+        )
+        self.assertEqual(result, "ホライゾンを使う。")
+
+    def test_insert_predictions_blocks_period_before_small_kana_and_prolonged_mark(self) -> None:
+        for text, bad_pos in [
+            ("やってみよう", 1),
+            ("コードを書く", 1),
+            ("きょうは晴れ", 1),
+        ]:
+            cleaned, positions = horizon_punctuation.prepare(text)
+            result = horizon_punctuation.insert_predictions(
+                text, cleaned, positions, {bad_pos: ".", len(cleaned): "."}
+            )
+            self.assertEqual(result, text + "。")
+
+    def test_insert_predictions_blocks_period_after_sokuon_or_non_terminal_particle(self) -> None:
+        for text, bad_pos in [
+            ("明日を確認する", 3),
+            ("学校へ行く", 3),
+            ("やってみよう", 2),
+            ("「テスト」", 1),
+        ]:
+            cleaned, positions = horizon_punctuation.prepare(text)
+            result = horizon_punctuation.insert_predictions(
+                text, cleaned, positions, {bad_pos: ".", len(cleaned): "."}
+            )
+            self.assertEqual(result, text + "。")
+
+    def test_insert_predictions_allows_period_at_sentence_end_and_before_closing_quote(self) -> None:
+        text = "テスト"
+        cleaned, positions = horizon_punctuation.prepare(text)
+        self.assertEqual(
+            horizon_punctuation.insert_predictions(text, cleaned, positions, {len(cleaned): "."}),
+            "テスト。",
+        )
+
+        quoted = "「テスト」"
+        q_cleaned, q_positions = horizon_punctuation.prepare(quoted)
+        self.assertEqual(
+            horizon_punctuation.insert_predictions(quoted, q_cleaned, q_positions, {4: "."}),
+            "「テスト。」",
+        )
+
+    def test_prepare_collapses_newlines_and_repeated_whitespace_preserving_positions(self) -> None:
+        text = "今日は\n\n  晴れ   です"
+        cleaned, positions = horizon_punctuation.prepare(text)
+        self.assertEqual(cleaned, "今日は 晴れ です")
+        self.assertEqual(len(cleaned), len(positions))
+        result = horizon_punctuation.insert_predictions(
+            text, cleaned, positions, {len(cleaned): "."}
+        )
+        self.assertEqual(result, "今日は\n\n  晴れ   です。")
+
+    def test_labels_gates_low_confidence_mid_sentence_period(self) -> None:
+        import numpy as np
+
+        class FakeEncoded:
+            def __init__(self, n: int) -> None:
+                self.ids = list(range(10, 10 + n))
+                self.offsets = [(i, i + 1) for i in range(n)]
+
+        class FakeTokenizer:
+            def encode(self, text: str, add_special_tokens: bool = False) -> FakeEncoded:
+                return FakeEncoded(len(text))
+
+        class FakeSession:
+            def run(self, _out, feed):
+                # 4 content tokens + <bos>/<eos>:
+                # tok 0: low-confidence '.' with strong ',' -> should demote to ','
+                # tok 1: low-confidence '.' with weak ','  -> should suppress to '0'
+                # tok 2: high-confidence '.'               -> should remain '.'
+                # tok 3 (final token): low-confidence '.'  -> sentence-end allowed as '.'
+                logits = np.array(
+                    [[
+                        [0.0, 0.0, 0.0],
+                        [0.8, 1.0, 0.7],
+                        [0.9, 1.0, -2.0],
+                        [0.0, 5.0, 0.0],
+                        [0.8, 1.0, 0.7],
+                        [0.0, 0.0, 0.0],
+                    ]],
+                    dtype=np.float32,
+                )
+                return [logits]
+
+        punctuator = horizon_punctuation.Punctuator.__new__(horizon_punctuation.Punctuator)
+        punctuator.np = np
+        punctuator.tokenizer = FakeTokenizer()
+        punctuator.session = FakeSession()
+        punctuator._input_names = ("input_ids", "attention_mask")
+        punctuator.id2label = {"0": "0", "1": ".", "2": ","}
+        punctuator.bos = 2
+        punctuator.eos = 1
+
+        labels = punctuator._labels("abcd")
+        self.assertEqual(labels[1], ",")
+        self.assertEqual(labels[2], "0")
+        self.assertEqual(labels[3], ".")
+        self.assertEqual(labels[4], ".")
+
+    def test_labels_long_text_chunking_uses_left_context_overlap(self) -> None:
+        import numpy as np
+
+        total = 450
+
+        class FakeEncoded:
+            def __init__(self, n: int) -> None:
+                self.ids = list(range(10, 10 + n))
+                self.offsets = [(i, i + 1) for i in range(n)]
+
+        class FakeTokenizer:
+            def encode(self, text: str, add_special_tokens: bool = False) -> FakeEncoded:
+                return FakeEncoded(len(text))
+
+        class FakeSession:
+            def __init__(self) -> None:
+                self.windows: list[int] = []
+
+            def run(self, _out, feed):
+                ids = feed["input_ids"][0]
+                content_len = len(ids) - 2
+                self.windows.append(int(ids[1]) - 10)
+                logits = np.zeros((1, len(ids), 3), dtype=np.float32)
+                logits[:, :, 0] = 5.0
+                # Simulate unstable model predicting '.' near the start of any chunk (idx < 50).
+                for idx in range(min(50, content_len)):
+                    logits[0, idx + 1, 0] = 0.0
+                    logits[0, idx + 1, 1] = 5.0
+                return [logits]
+
+        punctuator = horizon_punctuation.Punctuator.__new__(horizon_punctuation.Punctuator)
+        punctuator.np = np
+        punctuator.tokenizer = FakeTokenizer()
+        punctuator.session = FakeSession()
+        punctuator._input_names = ("input_ids", "attention_mask")
+        punctuator.id2label = {"0": "0", "1": ".", "2": ","}
+        punctuator.bos = 2
+        punctuator.eos = 1
+
+        labels = punctuator._labels("あ" * total)
+        # Second window must start with left overlap (300, not 350), so tokens 350..399 are not at chunk start.
+        self.assertEqual(punctuator.session.windows[0], 0)
+        self.assertLessEqual(punctuator.session.windows[1], 300)
+        for pos in range(351, 401):
+            self.assertEqual(labels[pos], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

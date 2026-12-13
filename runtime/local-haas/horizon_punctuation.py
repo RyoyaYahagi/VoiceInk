@@ -11,17 +11,52 @@ import re
 import threading
 
 CJK = re.compile(r'[぀-ヿ㐀-鿿豈-﫿]')
+KATAKANA = re.compile(r'[ァ-ヶー]')
 MARKS = re.compile(r'[.,;:!?。，、；：！？؟،¿¡…।॥۔።፣፧]')
 OUTPUT_MARKS = {'.': '。', ',': '、', '?': '？', ':': '：', '-': '——'}
 
+# Horizon is trained mostly on written prose; gating low-confidence mid-sentence periods
+# avoids choppy breaks in spoken Japanese without suppressing clear sentence boundaries.
+PERIOD_MIN_PROB = 0.65
+COMMA_FALLBACK_MIN_PROB = 0.20
+CHUNK_TOKENS = 400
+OVERLAP_TOKENS = 50
+
+_NO_PERIOD_BEFORE = frozenset('ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶー・々ゝゞヽヾ')
+_NO_PERIOD_AFTER = frozenset('「『（([【〈《〔っッをへ')
+
 
 def prepare(text):
+    chars = []
     positions = []
+    pending_space = None
     for i, char in enumerate(text):
+        if char.isspace():
+            if chars and pending_space is None:
+                pending_space = i
+            continue
         numeric = char in '.,:' and 0 < i < len(text)-1 and text[i-1].isdigit() and text[i+1].isdigit()
         if numeric or not MARKS.fullmatch(char):
+            if pending_space is not None:
+                # Collapse newlines/repeated whitespace to a single space to match Horizon's input distribution.
+                chars.append(' ')
+                positions.append(pending_space)
+                pending_space = None
+            chars.append(char)
             positions.append(i)
-    return ''.join(text[i] for i in positions), positions
+    return ''.join(chars), positions
+
+
+def _can_insert_period(cleaned, end):
+    if end >= len(cleaned):
+        return True
+    prev_ch = cleaned[end - 1]
+    next_ch = cleaned[end]
+    if next_ch in _NO_PERIOD_BEFORE or prev_ch in _NO_PERIOD_AFTER:
+        return False
+    if KATAKANA.fullmatch(prev_ch) and KATAKANA.fullmatch(next_ch):
+        return False
+    return True
 
 
 def insert_predictions(text, cleaned, positions, labels):
@@ -32,6 +67,8 @@ def insert_predictions(text, cleaned, positions, labels):
         if label not in OUTPUT_MARKS or not 0 < end <= len(positions):
             raise ValueError('Invalid punctuation prediction')
         if not (end == len(cleaned) or cleaned[end].isspace() or CJK.match(cleaned[end-1])):
+            continue
+        if label == '.' and not _can_insert_period(cleaned, end):
             continue
         at = positions[end-1] + 1
         # Do not insert a mark across an existing mark, even one of several.
@@ -120,24 +157,54 @@ class Punctuator:
         if self.bos is None or self.eos is None:
             raise ValueError('Missing boundary tokens')
 
+    def _decode_label(self, probs_row, *, is_final_token, comma_idx, zero_idx):
+        top_id = int(probs_row.argmax())
+        label = self.id2label[str(top_id)]
+        if label != '.' or is_final_token:
+            return label
+        period_prob = float(probs_row[top_id])
+        if period_prob >= PERIOD_MIN_PROB:
+            return label
+        if comma_idx is not None:
+            comma_prob = float(probs_row[comma_idx])
+            zero_prob = float(probs_row[zero_idx]) if zero_idx is not None else 0.0
+            if comma_prob >= COMMA_FALLBACK_MIN_PROB and (period_prob + comma_prob) > zero_prob:
+                return ','
+        return '0'
+
     def _labels(self, text):
         encoded = self.tokenizer.encode(text, add_special_tokens=False)
-        predictions, start = {}, 0
-        while start < len(encoded.ids):
-            end = min(start + 400, len(encoded.ids))
-            ids = self.np.array([[self.bos] + encoded.ids[start:end] + [self.eos]], dtype=self.np.int64)
+        total = len(encoded.ids)
+        comma_idx = next((int(k) for k, v in self.id2label.items() if v == ','), None)
+        zero_idx = next((int(k) for k, v in self.id2label.items() if v == '0'), None)
+        predictions, win_start = {}, 0
+        while win_start < total:
+            win_end = min(win_start + CHUNK_TOKENS, total)
+            ids = self.np.array([[self.bos] + encoded.ids[win_start:win_end] + [self.eos]], dtype=self.np.int64)
             feed = {}
             for name in self._input_names:
                 if name == 'input_ids': feed[name] = ids
                 elif name == 'attention_mask': feed[name] = self.np.ones_like(ids)
-            predicted = self.session.run(None, feed)[0][0, 1:-1].argmax(-1).tolist()
-            keep_to = end if end == len(encoded.ids) else end - 50
-            for k in range(start, keep_to):
+            logits = self.session.run(None, feed)[0][0, 1:-1]
+            shifted = logits - logits.max(axis=-1, keepdims=True)
+            exp_logits = self.np.exp(shifted)
+            probs = exp_logits / exp_logits.sum(axis=-1, keepdims=True)
+
+            # Keep only the interior of overlapping windows so boundary tokens always have both left and right context.
+            keep_from = 0 if win_start == 0 else win_start + OVERLAP_TOKENS
+            keep_to = win_end if win_end == total else win_end - OVERLAP_TOKENS
+            for k in range(keep_from, keep_to):
                 s, e = encoded.offsets[k]
                 if e > s:
-                    predictions[e] = self.id2label[str(predicted[k-start])]
-            if end == len(encoded.ids): break
-            start = keep_to
+                    predictions[e] = self._decode_label(
+                        probs[k - win_start],
+                        is_final_token=(k == total - 1),
+                        comma_idx=comma_idx,
+                        zero_idx=zero_idx,
+                    )
+            if win_end == total:
+                break
+            win_start = keep_to - OVERLAP_TOKENS
         return predictions
 
     def __call__(self, text):

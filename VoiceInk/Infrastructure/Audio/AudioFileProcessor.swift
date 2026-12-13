@@ -87,7 +87,7 @@ class AudioProcessor {
             try audioFile.read(into: inputBuffer, frameCount: framesToRead)
 
             if sampleRate == AudioFormat.targetSampleRate && channels == AudioFormat.targetChannels {
-                let chunkSamples = convertToWhisperFormat(inputBuffer)
+                let chunkSamples = convertToNormalizedMonoSamples(inputBuffer)
                 allSamples.append(contentsOf: chunkSamples)
             } else {
                 guard let converter = AVAudioConverter(from: format, to: outputFormat) else {
@@ -120,7 +120,7 @@ class AudioProcessor {
                     throw AudioProcessingError.conversionFailed
                 }
 
-                let chunkSamples = convertToWhisperFormat(outputBuffer)
+                let chunkSamples = convertToNormalizedMonoSamples(outputBuffer)
                 allSamples.append(contentsOf: chunkSamples)
             }
 
@@ -236,7 +236,7 @@ class AudioProcessor {
         }
     }
 
-    private func convertToWhisperFormat(_ buffer: AVAudioPCMBuffer) -> [Float] {
+    private func convertToNormalizedMonoSamples(_ buffer: AVAudioPCMBuffer) -> [Float] {
         guard let channelData = buffer.floatChannelData else {
             return []
         }

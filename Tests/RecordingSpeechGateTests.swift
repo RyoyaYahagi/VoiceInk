@@ -1,5 +1,4 @@
-// Standalone integration harness: compile with RecordingSpeechGate.swift and the whisper framework.
-// Place ggml-silero-v5.1.2.bin in the executable's app bundle Resources directory.
+// Standalone integration harness: compile with RecordingSpeechGate.swift.
 import AVFoundation
 import Foundation
 
