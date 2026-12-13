@@ -19,6 +19,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
     var currentSession: TranscriptionSession?
     var activeRecordingStartID: UUID?
     var recordingSpeechGate: RecordingSpeechGate?
+    private var activePipelineTask: Task<Void, Never>?
     private var activePipelineTranscriptionID: UUID?
     private var canceledPipelineTranscriptionIDs = Set<UUID>()
 
@@ -89,6 +90,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
             let stoppingFile = recordedFile
             await recorder.stopRecording()
             guard await drainRecordingSpeechGateIfNeeded(stoppingGate: stoppingGate, stoppingFile: stoppingFile) else {
+                await resetStaleTranscribingStateIfNeeded()
                 return
             }
 
@@ -97,6 +99,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
                 if let transcription {
                     await saveCanceledRecording(transcription)
                 }
+                await resetStaleTranscribingStateIfNeeded()
                 return
             }
 
@@ -125,8 +128,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
                 if !shouldCancelRecording {
                     logger.error("❌ No recorded file found after stopping recording")
                 }
-                recordingState = .idle
                 await cleanupResources()
+                await resetStaleTranscribingStateIfNeeded()
             }
         } else {
             activePipelineTranscriptionID = nil
@@ -283,6 +286,13 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
     // MARK: - Pipeline Dispatch
 
+    private func resetStaleTranscribingStateIfNeeded() async {
+        guard activeRecordingStartID == nil, recordingState == .transcribing else { return }
+        transcriptionProgress = nil
+        recordingState = .idle
+        await recorderUIManager?.dismissRecorderPanel()
+    }
+
     private func runPipeline(
         on transcription: Transcription,
         audioURL: URL,
@@ -298,7 +308,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
             } catch {
                 logger.error("Failed to save failed transcription: \(error, privacy: .public)")
             }
-            recordingState = .idle
+            await resetStaleTranscribingStateIfNeeded()
             return
         }
 
@@ -312,38 +322,45 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
         let vocabulary = CustomVocabularyService.shared.loadSavedVocabulary(from: modelContext)
 
-        await pipeline.run(
-            transcription: transcription,
-            audioURL: audioURL,
-            transcriptionConfiguration: transcriptionConfiguration,
-            session: session,
-            vocabulary: vocabulary,
-            sendAfterPaste: sendAfterPaste,
-            onStateChange: { [weak self] state in
-                guard let self, self.activePipelineTranscriptionID == transcriptionID else { return }
-                self.recordingState = state
-                if state != .transcribing {
-                    self.transcriptionProgress = nil
-                }
-            },
-            onProgress: { [weak self] progress in
-                Task { @MainActor in
+        let pipelineTask = Task { @MainActor [self] in
+            await self.pipeline.run(
+                transcription: transcription,
+                audioURL: audioURL,
+                transcriptionConfiguration: transcriptionConfiguration,
+                session: session,
+                vocabulary: vocabulary,
+                sendAfterPaste: sendAfterPaste,
+                onStateChange: { [weak self] state in
                     guard let self, self.activePipelineTranscriptionID == transcriptionID else { return }
-                    self.transcriptionProgress = progress
+                    self.recordingState = state
+                    if state != .transcribing {
+                        self.transcriptionProgress = nil
+                    }
+                },
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.activePipelineTranscriptionID == transcriptionID else { return }
+                        self.transcriptionProgress = progress
+                    }
+                },
+                shouldCancel: shouldCancel,
+                onCancel: { [weak self, session] in
+                    guard let self else { return }
+                    self.cancelPipelineSession(transcriptionID: transcriptionID, session: session)
+                },
+                onDismiss: { [weak self] in
+                    guard let self, self.activePipelineTranscriptionID == transcriptionID else { return }
+                    await self.recorderUIManager?.dismissRecorderPanel()
                 }
-            },
-            shouldCancel: shouldCancel,
-            onCancel: { [weak self, session] in
-                guard let self else { return }
-                self.cancelPipelineSession(transcriptionID: transcriptionID, session: session)
-            },
-            onDismiss: { [weak self] in
-                guard let self, self.activePipelineTranscriptionID == transcriptionID else { return }
-                await self.recorderUIManager?.dismissRecorderPanel()
-            }
-        )
+            )
+        }
+        activePipelineTask = pipelineTask
+        await pipelineTask.value
 
         defer {
+            if activePipelineTranscriptionID == transcriptionID {
+                activePipelineTask = nil
+            }
             canceledPipelineTranscriptionIDs.remove(transcriptionID)
         }
 
@@ -351,6 +368,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         await cleanupResources()
         guard activePipelineTranscriptionID == transcriptionID else { return }
 
+        activePipelineTask = nil
         activePipelineTranscriptionID = nil
         transcriptionProgress = nil
         currentSession = nil
@@ -387,6 +405,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
     }
 
     func resetRecordingSession() async {
+        activePipelineTask?.cancel()
+        activePipelineTask = nil
         cancelCurrentSession()
         activeRecordingStartID = nil
         activePipelineTranscriptionID = nil
@@ -408,6 +428,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
             canceledPipelineTranscriptionIDs.insert(activePipelineTranscriptionID)
         }
 
+        activePipelineTask?.cancel()
         cancelCurrentSession()
     }
 

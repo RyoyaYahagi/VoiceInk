@@ -50,5 +50,39 @@ struct AutoLearnCorrectionDiffTests {
         require(!AutoLearnReviewEligibility.accepts(source: "cats", destination: "cat"),
                 "inflection pair must be rejected")
         print("PASS local Japanese replacement, inflection rejection and eligibility check")
+
+        // Single-character prefix/suffix truncation must be rejected as accidental erase artifacts.
+        require(!AutoLearnLocalReviewPolicy.accepts(source: "最後のパーセントって入れる", destination: "最"),
+                "leading single-char truncation must be rejected")
+        require(!AutoLearnLocalReviewPolicy.accepts(source: "フェーリングで来た。", destination: "フ"),
+                "leading single-char katakana truncation must be rejected")
+        require(!AutoLearnLocalReviewPolicy.accepts(source: "テスト", destination: "ト"),
+                "trailing single-char truncation must be rejected")
+        require(AutoLearnLocalReviewPolicy.accepts(source: "木", destination: "気"),
+                "single-char to distinct single-char replacement must remain accepted")
+        print("PASS single-char truncation rejection")
+
+        // Full-erase detection on blank snapshot must clear leftover prefix without breaking chat-send recovery.
+        require(AutoLearnAXRuntime.shouldDiscardLastReadableTextOnBlank(
+            lastReadableText: "最",
+            baselineFieldText: "最後のパーセントって入れる"
+        ), "single leftover char prefix must be treated as full erase")
+        require(AutoLearnAXRuntime.shouldDiscardLastReadableTextOnBlank(
+            lastReadableText: "フ",
+            baselineFieldText: "フェーリングで来た。"
+        ), "single leftover katakana prefix must be treated as full erase")
+        require(AutoLearnAXRuntime.shouldDiscardLastReadableTextOnBlank(
+            lastReadableText: "最後の",
+            baselineFieldText: "最後のパーセントって入れる"
+        ), "drastically shortened prefix must be treated as full erase")
+        require(!AutoLearnAXRuntime.shouldDiscardLastReadableTextOnBlank(
+            lastReadableText: "明日はGitHubで確認します。",
+            baselineFieldText: "明日はギットハブで確認します。"
+        ), "chat-send after correction must preserve lastReadableText")
+        require(!AutoLearnAXRuntime.shouldDiscardLastReadableTextOnBlank(
+            lastReadableText: "最後のパーセントって入れ",
+            baselineFieldText: "最後のパーセントって入れる"
+        ), "minor trailing trim before send must preserve lastReadableText")
+        print("PASS AutoLearnAXRuntime blank full-erase detection")
     }
 }

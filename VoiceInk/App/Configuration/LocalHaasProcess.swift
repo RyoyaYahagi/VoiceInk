@@ -201,6 +201,7 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "com.voiceink.local-haas.worker-io", qos: .userInitiated)
     private var terminated = false
     private var reason: LocalHaasTerminationReason = .none
+    private var activeReply: LocalHaasWorkerReply<Data>?
     private var readBuffer = Data()
 
     init(executable: URL, scriptURL: URL, modelsURL: URL, idleTimeoutSeconds: Int) throws {
@@ -232,32 +233,43 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
     func terminate(reason: LocalHaasTerminationReason = .none) {
         lock.lock()
         if self.reason == .none { self.reason = reason }
+        let effectiveReason = self.reason
         let alreadyTerminated = terminated
         terminated = true
         let running = process.isRunning
         let pid = process.processIdentifier
+        let pendingReply = activeReply
+        activeReply = nil
         lock.unlock()
-        guard !alreadyTerminated else { return }
-        try? stdinPipe.fileHandleForWriting.close()
-        try? stdoutPipe.fileHandleForReading.close()
-        if running { kill(pid, SIGKILL) }
+        if !alreadyTerminated {
+            if running, pid > 0 { kill(pid, SIGKILL) }
+            try? stdinPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
+        }
+        pendingReply?.resolve(.failure(Self.error(for: effectiveReason)))
     }
 
     func gracefulClose() {
         lock.lock()
+        let effectiveReason = self.reason
         let alreadyTerminated = terminated
         terminated = true
         let running = process.isRunning
         let pid = process.processIdentifier
+        let pendingReply = activeReply
+        activeReply = nil
         lock.unlock()
-        guard !alreadyTerminated else { return }
-        // Closing stdin lets the worker exit cleanly via EOF and free native model memory.
-        try? stdinPipe.fileHandleForWriting.close()
-        try? stdoutPipe.fileHandleForReading.close()
-        guard running else { return }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-            if self.process.isRunning { kill(pid, SIGKILL) }
+        if !alreadyTerminated {
+            // Closing stdin lets the worker exit cleanly via EOF and free native model memory.
+            try? stdinPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
+            if running, pid > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                    if self.process.isRunning { kill(pid, SIGKILL) }
+                }
+            }
         }
+        pendingReply?.resolve(.failure(Self.error(for: effectiveReason)))
     }
 
     func send(
@@ -285,11 +297,28 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let reply = LocalHaasWorkerReply<Data>(continuation)
+                lock.lock()
+                if terminated {
+                    let effectiveReason = self.reason
+                    lock.unlock()
+                    reply.resolve(.failure(Self.error(for: effectiveReason)))
+                    return
+                }
+                activeReply = reply
+                lock.unlock()
+
                 ioQueue.async {
+                    defer {
+                        self.lock.lock()
+                        if self.activeReply === reply {
+                            self.activeReply = nil
+                        }
+                        self.lock.unlock()
+                    }
                     let chunkTimeout = max(1, timeout)
                     let overallCap = max(chunkTimeout * 4, 600)
                     var chunkDeadline: DispatchWorkItem?
-                    let overallDeadline = DispatchWorkItem { [weak self] in
+                    let overallDeadline = DispatchWorkItem { [weak self = self] in
                         self?.terminate(reason: .timedOut)
                     }
                     func scheduleChunkDeadline() {
@@ -362,7 +391,8 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
     }
 
     private func readLine() throws -> Data {
-        let handle = stdoutPipe.fileHandleForReading
+        let fd = stdoutPipe.fileHandleForReading.fileDescriptor
+        var scratch = [UInt8](repeating: 0, count: 4096)
         while true {
             if let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
                 let line = readBuffer.prefix(upTo: newlineIndex)
@@ -372,10 +402,26 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
             guard readBuffer.count <= Self.maxResponseBytes else {
                 throw LocalHaasError.workerFailed
             }
-            guard let chunk = try handle.read(upToCount: 4096), !chunk.isEmpty else {
+            // Use POSIX read(2) directly instead of FileHandle.read(upToCount:),
+            // which blocks until the full count or EOF on macOS pipes and stalls warm workers.
+            let bytesRead = scratch.withUnsafeMutableBytes { ptr in
+                Darwin.read(fd, ptr.baseAddress, ptr.count)
+            }
+            if bytesRead > 0 {
+                readBuffer.append(contentsOf: scratch.prefix(bytesRead))
+            } else if bytesRead < 0 && errno == EINTR {
+                continue
+            } else {
                 throw LocalHaasError.workerFailed
             }
-            readBuffer.append(chunk)
+        }
+    }
+
+    private static func error(for reason: LocalHaasTerminationReason) -> Error {
+        switch reason {
+        case .timedOut: return URLError(.timedOut)
+        case .cancelled: return CancellationError()
+        case .none: return LocalHaasError.workerFailed
         }
     }
 
@@ -383,11 +429,7 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
         lock.lock()
         let reason = self.reason
         lock.unlock()
-        switch reason {
-        case .timedOut: return URLError(.timedOut)
-        case .cancelled: return CancellationError()
-        case .none: return LocalHaasError.workerFailed
-        }
+        return Self.error(for: reason)
     }
 }
 
