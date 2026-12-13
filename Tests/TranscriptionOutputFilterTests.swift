@@ -16,6 +16,12 @@ final class FillerWordManager {
             let actual = TranscriptionOutputFilter.filter(input)
             precondition(actual == expected, "Expected \(expected), got \(actual)")
         }
-        print("PASS Japanese filler boundaries and upstream English cleanup/quoted-word preservation")
+        // Verify repeated calls hit cache identically and dynamic filler changes invalidate immediately.
+        precondition(TranscriptionOutputFilter.filter("えーと、再確認します。") == "再確認します。")
+        FillerWordManager.shared.fillerWords.append("まあ")
+        precondition(TranscriptionOutputFilter.filter("まあ、問題ないです。") == "問題ないです。")
+        FillerWordManager.shared.fillerWords.removeAll { $0 == "まあ" }
+        precondition(TranscriptionOutputFilter.filter("まあ、問題ないです。") == "まあ、問題ないです。")
+        print("PASS Japanese filler boundaries, upstream English cleanup/quoted-word preservation, and filler plan cache invalidation")
     }
 }

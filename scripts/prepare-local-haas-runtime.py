@@ -28,6 +28,17 @@ def digest(path):
             h.update(chunk)
     return h.hexdigest()
 
+def compile_bytecode(destination, targets):
+    executable = destination / 'python/bin/python3.13'
+    if not executable.exists():
+        return
+    # Use checked-hash invalidation so app-bundle copies that alter mtimes still reuse precompiled .pyc files.
+    subprocess.run(
+        [str(executable), '-I', '-m', 'compileall', '-q', '--invalidation-mode=checked-hash',
+         *[str(target) for target in targets]],
+        check=True,
+    )
+
 def prepare(destination, cache):
     if platform.machine() != 'arm64':
         raise RuntimeError('The bundled runtime currently supports Apple Silicon only')
@@ -37,8 +48,15 @@ def prepare(destination, cache):
     stamp = destination / 'runtime.json'
     if stamp.exists() and json.loads(stamp.read_text()).get('fingerprint') == fingerprint:
         # Always refresh our own scripts, including after source-only edits.
+        copied_py = []
         for p in (ROOT / 'runtime/local-haas').glob('*'):
-            if p.is_file() and p.suffix in (".py", ".json"): shutil.copy2(p, destination / p.name)
+            if p.is_file() and p.suffix in (".py", ".json"):
+                target = destination / p.name
+                shutil.copy2(p, target)
+                if p.suffix == '.py':
+                    copied_py.append(target)
+        if copied_py:
+            compile_bytecode(destination, copied_py)
         return
     cache.mkdir(parents=True, exist_ok=True)
     for name, (url, sha) in ASSETS.items():
@@ -101,6 +119,10 @@ def prepare(destination, cache):
         # Relocate before import validation: staging prefixes must not be necessary at runtime.
         if destination.exists(): shutil.rmtree(destination)
         shutil.move(stage, destination)
+    compile_bytecode(destination, [
+        destination / 'python/lib/python3.13',
+        *[p for p in destination.glob('*.py') if p.is_file()],
+    ])
     subprocess.run([str(destination / 'python/bin/python3.13'), '-I', '-B', '-c',
                     'import numpy, onnxruntime, tokenizers, ctypes; '
                     'assert ctypes.CDLL(__import__("sys").argv[1]).speech_api_version_major() == 4',

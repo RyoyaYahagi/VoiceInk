@@ -16,6 +16,7 @@ final class WordReplacementService {
     private struct PreparedRule {
         let original: String
         let replacement: String
+        let escapedTemplate: String
         let regex: NSRegularExpression?
     }
 
@@ -65,17 +66,16 @@ final class WordReplacementService {
 
             if let regex = rule.regex {
                 let range = NSRange(modifiedText.startIndex..., in: modifiedText)
-                let matchCount = regex.numberOfMatches(in: modifiedText, options: [], range: range)
-                guard matchCount > 0 else { continue }
+                guard regex.firstMatch(in: modifiedText, options: [], range: range) != nil else { continue }
 
                 logger.debug(
-                    "Applying boundary-aware word replacement \(original, privacy: .private) -> \(replacementText, privacy: .private), matches=\(matchCount, privacy: .public)"
+                    "Applying boundary-aware word replacement \(original, privacy: .private) -> \(replacementText, privacy: .private)"
                 )
                 modifiedText = regex.stringByReplacingMatches(
                     in: modifiedText,
                     options: [],
                     range: range,
-                    withTemplate: NSRegularExpression.escapedTemplate(for: replacementText)
+                    withTemplate: rule.escapedTemplate
                 )
                 matchedRuleCount += 1
             } else {
@@ -144,7 +144,12 @@ final class WordReplacementService {
         // conflicts, but older stores may contain multiple rules for a trigger.
         let prepared = sortedRules.compactMap { rule -> PreparedRule? in
             guard usesWordBoundaries(for: rule.original) else {
-                return PreparedRule(original: rule.original, replacement: rule.replacement, regex: nil)
+                return PreparedRule(
+                    original: rule.original,
+                    replacement: rule.replacement,
+                    escapedTemplate: "",
+                    regex: nil
+                )
             }
 
             // Unicode-aware lookarounds treat punctuation as a boundary while
@@ -154,7 +159,12 @@ final class WordReplacementService {
                 let wordChar = "[[\\p{L}\\p{M}\\p{N}]-[\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}\\p{scx=Hangul}\\p{scx=Thai}]]"
                 let pattern = "(?<!\(wordChar))\(escaped)(?!\(wordChar))"
                 let regex = try NSRegularExpression(pattern: pattern, options: .caseInsensitive)
-                return PreparedRule(original: rule.original, replacement: rule.replacement, regex: regex)
+                return PreparedRule(
+                    original: rule.original,
+                    replacement: rule.replacement,
+                    escapedTemplate: NSRegularExpression.escapedTemplate(for: rule.replacement),
+                    regex: regex
+                )
             } catch {
                 logger.error(
                     "Could not build matcher for word replacement \(rule.original, privacy: .private): \(error, privacy: .public)"

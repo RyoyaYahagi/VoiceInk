@@ -637,6 +637,108 @@ class TranscribeWorkerTests(unittest.TestCase):
             finally:
                 self._cleanup_proc(proc)
 
+    def test_worker_eager_horizon_and_warmup_run_during_idle_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fake_horizon_dir(root)
+            state_file = root / 'state.json'
+
+            proc = self._spawn(
+                state_file,
+                [''],
+                ['--models', str(root), '--worker', '--idle-timeout', '0.35', '--eager-horizon', '--warmup', '1'],
+            )
+            try:
+                proc.wait(timeout=3)
+                self.assertEqual(proc.returncode, 0)
+                counts = json.loads(state_file.read_text(encoding='utf-8'))
+                self.assertEqual(counts['model_load'], 1)
+                self.assertEqual(counts['model_free'], 1)
+                self.assertEqual(counts['punctuator_init'], 1)
+                self.assertEqual(counts['transcribe'], 1)
+            finally:
+                self._cleanup_proc(proc)
+
+    def test_worker_eager_horizon_propagates_punctuator_failure_as_partial_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fake_horizon_dir(root)
+            wav = root / 'eager_fail.wav'
+            write_pcm16_wav(wav)
+            state_file = root / 'state.json'
+
+            proc = self._spawn(
+                state_file,
+                ['並列初期化テスト'],
+                ['--models', str(root), '--worker', '--idle-timeout', '10', '--eager-horizon'],
+                env_extra={'VOICEINK_TEST_FAIL_PUNCTUATOR': '1'},
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({'id': 'epfail1', 'audio': str(wav)}) + '\n')
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                self.assertTrue(line)
+                final = json.loads(line)
+                self.assertEqual(final['id'], 'epfail1')
+                self.assertEqual(final['error'], 'RuntimeError')
+                self.assertEqual(final['partial_text'], '並列初期化テスト')
+                proc.stdin.close()
+                proc.wait(timeout=3)
+            finally:
+                self._cleanup_proc(proc)
+
+    def test_worker_skips_warmup_when_request_already_queued_on_stdin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fake_horizon_dir(root)
+            wav = root / 'queued.wav'
+            write_pcm16_wav(wav)
+            state_file = root / 'state.json'
+            stdin_file = root / 'queued.jsonl'
+            stdin_file.write_text(
+                json.dumps({'id': 'q1', 'audio': str(wav)}) + '\n',
+                encoding='utf-8',
+            )
+
+            proc = self._spawn(
+                state_file,
+                ['即時リクエスト'],
+                ['--models', str(root), '--worker', '--idle-timeout', '10', '--eager-horizon', '--warmup', '1'],
+            )
+            try:
+                # Feed the request immediately before waiting, and verify a pre-populated pipe reports pending input.
+                r_fd, w_fd = os.pipe()
+                try:
+                    os.write(w_fd, b'{"id":"p"}\n')
+                    with os.fdopen(r_fd, 'rb', buffering=0) as r_stream:
+                        import transcribe
+                        reader = transcribe._IdleLineReader(r_stream)
+                        self.assertTrue(reader.has_pending_input())
+                finally:
+                    os.close(w_fd)
+
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(stdin_file.read_text(encoding='utf-8'))
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                self.assertTrue(line)
+                reply = json.loads(line)
+                self.assertEqual(reply['id'], 'q1')
+                self.assertEqual(reply['text'], '即時リクエスト。')
+                self.assertEqual(reply['punctuation'], 'applied')
+                proc.stdin.close()
+                proc.wait(timeout=3)
+            finally:
+                self._cleanup_proc(proc)
+
+    def test_prepare_local_haas_runtime_precompiles_checked_hash_bytecode(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        script = (repo_root / 'scripts/prepare-local-haas-runtime.py').read_text(encoding='utf-8')
+        self.assertIn('compileall', script)
+        self.assertIn('--invalidation-mode=checked-hash', script)
+        self.assertIn('compile_bytecode(', script)
+
 
 if __name__ == '__main__':
     unittest.main()

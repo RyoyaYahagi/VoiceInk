@@ -236,6 +236,65 @@ while True:
         }
         await progressWorker.shutdown()
 
+        // Verify extended warm grace defaults, prewarm session reuse with eager-horizon/warmup flags, and idle cleanup.
+        precondition(LocalHaasWorker.defaultWarmGracePeriod == .seconds(300),
+            "Default warm grace period must be 300s")
+        precondition(LocalHaasWorker.defaultWorkerIdleTimeoutSeconds == 305,
+            "Default worker idle timeout must include 5s safety margin beyond warm grace period")
+        let prewarmScript = root.appendingPathComponent("fake_prewarm_worker.py")
+        let prewarmPidFile = root.appendingPathComponent("prewarm.pid")
+        let prewarmScriptBody = """
+import json, os, sys
+pid = os.getpid()
+with open(\(String(reflecting: prewarmPidFile.path)), "w", encoding="utf-8") as f:
+    json.dump({"pid": pid, "argv": sys.argv[1:]}, f)
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    req = json.loads(line)
+    out = {"id": req["id"], "text": "ok", "punctuation": "unchanged", "pid": pid, "argv": sys.argv[1:]}
+    sys.stdout.buffer.write((json.dumps(out) + "\\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+"""
+        try prewarmScriptBody.write(to: prewarmScript, atomically: true, encoding: .utf8)
+        let prewarmWorker = LocalHaasWorker(
+            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            scriptURL: prewarmScript,
+            modelsURL: root,
+            warmGracePeriod: .seconds(5),
+            workerIdleTimeoutSeconds: 10
+        )
+        await prewarmWorker.prewarm()
+        // Wait briefly for the prewarmed Python process to write its PID file.
+        for _ in 0..<40 where !FileManager.default.fileExists(atPath: prewarmPidFile.path) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        struct PrewarmInfo: Decodable { let pid: Int; let argv: [String] }
+        let prewarmInfo = try JSONDecoder().decode(PrewarmInfo.self, from: Data(contentsOf: prewarmPidFile))
+        precondition(prewarmInfo.argv.contains("--eager-horizon"), "Worker must enable --eager-horizon")
+        precondition(prewarmInfo.argv.contains("--warmup") && prewarmInfo.argv.contains("1"),
+            "Worker must enable --warmup 1")
+        let afterPrewarmData = try await prewarmWorker.transcribe(
+            audioURL: root.appendingPathComponent("ok.wav"),
+            timeout: 10
+        )
+        let afterPrewarmInfo = try JSONDecoder().decode(PrewarmInfo.self, from: afterPrewarmData)
+        precondition(afterPrewarmInfo.pid == prewarmInfo.pid,
+            "First transcribe after prewarm must reuse the prewarmed worker process")
+        await prewarmWorker.shutdown()
+        print("PASS: prewarm spawns worker with --eager-horizon/--warmup 1 and reuses exact PID on transcribe")
+
+        // Verify RecordingVocabulary phonetic matcher cache returns identical results and invalidates on term changes.
+        let vocabA = RecordingVocabulary(savedTerms: ["VoiceInk", "Kubernetes"])
+        let corrected1 = try await vocabA.correctTranscription("testing voiceinc setup")
+        let corrected2 = try await vocabA.correctTranscription("testing voiceinc setup")
+        precondition(corrected1 == corrected2, "Cached PhoneticVocabularyMatcher must return identical output")
+        let vocabB = RecordingVocabulary(savedTerms: ["TypeScript"])
+        let correctedB = try await vocabB.correctTranscription("testing voiceinc setup")
+        precondition(!correctedB.contains("VoiceInk"), "Changed vocabulary terms must invalidate cached matcher")
+        print("PASS: RecordingVocabulary phonetic matcher cache preserves output and invalidates cleanly")
+
         if CommandLine.arguments.count >= 4 {
             let runtimePath = URL(fileURLWithPath: CommandLine.arguments[1])
             let models = URL(fileURLWithPath: CommandLine.arguments[2])

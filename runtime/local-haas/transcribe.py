@@ -239,6 +239,12 @@ class _IdleLineReader:
         self._fd = stream.fileno()
         self._buffer = bytearray()
 
+    def has_pending_input(self):
+        if self._buffer:
+            return True
+        ready, _, _ = select.select([self._fd], [], [], 0.0)
+        return bool(ready)
+
     def readline(self, timeout):
         deadline = None if timeout is None or timeout <= 0 else time.monotonic() + timeout
         while True:
@@ -263,79 +269,116 @@ class _IdleLineReader:
             self._buffer.extend(chunk)
 
 
-def run_worker(library, model_path, horizon_dir, idle_timeout):
+def run_worker(library, model_path, horizon_dir, idle_timeout, *, eager_horizon=False, warmup_runs=0):
     punctuator = None
+    punctuator_error = None
+    punctuator_ready = threading.Event()
+    horizon_thread = None
+
+    def _load_horizon_in_background():
+        nonlocal punctuator, punctuator_error
+        try:
+            punctuator = Punctuator(horizon_dir)
+        except Exception as error:
+            punctuator_error = error
+        finally:
+            punctuator_ready.set()
+
+    if eager_horizon:
+        # Overlap Horizon ONNX session initialization with HaaS model loading so cold starts do not serialize both.
+        horizon_thread = threading.Thread(target=_load_horizon_in_background, daemon=True)
+        horizon_thread.start()
 
     def get_punctuator():
         nonlocal punctuator
+        if horizon_thread is not None:
+            punctuator_ready.wait()
+            if punctuator_error is not None:
+                raise punctuator_error
+            return punctuator
         if punctuator is None:
             punctuator = Punctuator(horizon_dir)
         return punctuator
 
     reader = _IdleLineReader(sys.stdin)
-    with SpeechRecognizer(library, model_path) as recognizer:
-        while True:
-            raw_line = reader.readline(idle_timeout)
-            # Exit cleanly on either idle timeout (None) or parent pipe EOF ('').
-            if raw_line is None or raw_line == '':
-                break
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            request_id = None
-            try:
-                request = json.loads(stripped)
-                if not isinstance(request, dict):
-                    raise ValueError('Invalid request payload')
-                if request.get('cmd') == 'shutdown':
+    try:
+        with SpeechRecognizer(library, model_path) as recognizer:
+            if warmup_runs > 0 and not reader.has_pending_input():
+                import numpy as np
+                # Warm Metal/graph pipelines during recording idle time; skip immediately if a real request is already waiting.
+                silence = np.zeros(8000, dtype=np.float32)
+                for _ in range(warmup_runs):
+                    if reader.has_pending_input():
+                        break
+                    try:
+                        recognizer.transcribe_samples(silence, 16000)
+                    except Exception:
+                        break
+            while True:
+                raw_line = reader.readline(idle_timeout)
+                # Exit cleanly on either idle timeout (None) or parent pipe EOF ('').
+                if raw_line is None or raw_line == '':
                     break
-                request_id = request.get('id')
-                audio_path = request.get('audio')
-                if not audio_path:
-                    raise ValueError('Missing audio path')
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                request_id = None
+                try:
+                    request = json.loads(stripped)
+                    if not isinstance(request, dict):
+                        raise ValueError('Invalid request payload')
+                    if request.get('cmd') == 'shutdown':
+                        break
+                    request_id = request.get('id')
+                    audio_path = request.get('audio')
+                    if not audio_path:
+                        raise ValueError('Missing audio path')
 
-                def emit_progress(*, chunk_index, chunk_count, processed_sec, total_sec, elapsed_sec, chunk_text):
-                    event = {
-                        'type': 'progress',
-                        'chunk_index': chunk_index,
-                        'chunk_count': chunk_count,
-                        'processed_sec': round(processed_sec, 3),
-                        'total_sec': round(total_sec, 3),
-                        'elapsed_sec': round(elapsed_sec, 3),
-                        'chunk_text': chunk_text,
+                    def emit_progress(*, chunk_index, chunk_count, processed_sec, total_sec, elapsed_sec, chunk_text):
+                        event = {
+                            'type': 'progress',
+                            'chunk_index': chunk_index,
+                            'chunk_count': chunk_count,
+                            'processed_sec': round(processed_sec, 3),
+                            'total_sec': round(total_sec, 3),
+                            'elapsed_sec': round(elapsed_sec, 3),
+                            'chunk_text': chunk_text,
+                        }
+                        if request_id is not None:
+                            event['id'] = request_id
+                        print(json.dumps(event, ensure_ascii=False), flush=True)
+
+                    original, chunk_count = recognizer.transcribe_chunked(Path(audio_path), on_chunk=emit_progress)
+                    try:
+                        response = _format_transcription(original, get_punctuator, request_id=request_id)
+                    except Exception as punct_error:
+                        if original and original.strip():
+                            raise PartialTranscriptionError(
+                                punct_error,
+                                partial_text=original,
+                                completed_chunks=chunk_count,
+                                chunk_count=chunk_count,
+                            ) from punct_error
+                        raise
+                except PartialTranscriptionError as error:
+                    # Surface already-recognized chunks via structured protocol fields so Swift can save partial history.
+                    response = {
+                        'error': type(error.cause).__name__,
+                        'partial_text': error.partial_text,
+                        'completed_chunks': error.completed_chunks,
+                        'chunk_count': error.chunk_count,
                     }
                     if request_id is not None:
-                        event['id'] = request_id
-                    print(json.dumps(event, ensure_ascii=False), flush=True)
-
-                original, chunk_count = recognizer.transcribe_chunked(Path(audio_path), on_chunk=emit_progress)
-                try:
-                    response = _format_transcription(original, get_punctuator, request_id=request_id)
-                except Exception as punct_error:
-                    if original and original.strip():
-                        raise PartialTranscriptionError(
-                            punct_error,
-                            partial_text=original,
-                            completed_chunks=chunk_count,
-                            chunk_count=chunk_count,
-                        ) from punct_error
-                    raise
-            except PartialTranscriptionError as error:
-                # Surface already-recognized chunks via structured protocol fields so Swift can save partial history.
-                response = {
-                    'error': type(error.cause).__name__,
-                    'partial_text': error.partial_text,
-                    'completed_chunks': error.completed_chunks,
-                    'chunk_count': error.chunk_count,
-                }
-                if request_id is not None:
-                    response['id'] = request_id
-            except Exception as error:
-                # Do not emit recognized text or arbitrary input values in diagnostics.
-                response = {'error': type(error).__name__}
-                if request_id is not None:
-                    response['id'] = request_id
-            print(json.dumps(response, ensure_ascii=False), flush=True)
+                        response['id'] = request_id
+                except Exception as error:
+                    # Do not emit recognized text or arbitrary input values in diagnostics.
+                    response = {'error': type(error).__name__}
+                    if request_id is not None:
+                        response['id'] = request_id
+                print(json.dumps(response, ensure_ascii=False), flush=True)
+    finally:
+        if horizon_thread is not None:
+            horizon_thread.join(timeout=5.0)
 
 
 def monitor_parent(parent):
@@ -350,6 +393,8 @@ def main():
     parser.add_argument('--audio', type=Path)
     parser.add_argument('--worker', action='store_true')
     parser.add_argument('--idle-timeout', type=float, default=60.0)
+    parser.add_argument('--eager-horizon', action='store_true')
+    parser.add_argument('--warmup', type=int, default=0)
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent
@@ -358,7 +403,14 @@ def main():
     horizon_dir = args.models / 'Horizon'
 
     if args.worker:
-        run_worker(library, haas_model, horizon_dir, args.idle_timeout)
+        run_worker(
+            library,
+            haas_model,
+            horizon_dir,
+            args.idle_timeout,
+            eager_horizon=args.eager_horizon,
+            warmup_runs=max(0, args.warmup),
+        )
         return
 
     if args.audio is None:

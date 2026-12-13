@@ -211,6 +211,8 @@ private final class LocalHaasWorkerSession: @unchecked Sendable {
             "--models", modelsURL.path,
             "--worker",
             "--idle-timeout", "\(idleTimeoutSeconds)",
+            "--eager-horizon",
+            "--warmup", "1",
         ]
         process.environment = LocalHaasProcess.sanitizedEnvironment
         process.standardInput = stdinPipe
@@ -479,7 +481,8 @@ private final class LocalHaasActiveSessionBox: @unchecked Sendable {
 
 /// Keeps a warm `--worker` Python process across back-to-back dictations, releasing it on idle or memory pressure.
 actor LocalHaasWorker {
-    static let defaultWarmGracePeriod: Duration = .seconds(60)
+    static let defaultWarmGracePeriod: Duration = .seconds(300)
+    static let defaultWorkerIdleTimeoutSeconds: Int = 305
 
     private let executable: URL
     private let scriptURL: URL
@@ -500,7 +503,7 @@ actor LocalHaasWorker {
         scriptURL: URL,
         modelsURL: URL,
         warmGracePeriod: Duration = defaultWarmGracePeriod,
-        workerIdleTimeoutSeconds: Int = 65
+        workerIdleTimeoutSeconds: Int = defaultWorkerIdleTimeoutSeconds
     ) {
         self.executable = executable
         self.scriptURL = scriptURL
@@ -516,6 +519,20 @@ actor LocalHaasWorker {
     nonisolated func terminateImmediately() {
         activeSessionBox.terminateImmediately()
         Task { await self.clearStateAfterImmediateTermination() }
+    }
+
+    /// Spawns or refreshes the warm worker in the background (e.g. while recording) so cold boot overlaps with speech.
+    func prewarm() async {
+        guard !operationIsActive else { return }
+        await acquireOperation()
+        defer { releaseOperation() }
+
+        cancelIdleShutdown()
+        shutdownAfterOperation = false
+        ensureMemoryPressureMonitoring()
+
+        guard let (activeSession, _) = try? obtainSession() else { return }
+        finishRequest(for: activeSession)
     }
 
     func transcribe(

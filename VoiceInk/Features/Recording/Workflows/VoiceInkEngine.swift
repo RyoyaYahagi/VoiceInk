@@ -184,6 +184,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
                             }
 
                             self.recordingState = .recording
+                            // Overlap cold worker boot (Python + HaaS + Horizon + warmup) with user speech.
+                            LocalHaasRuntime.shared.prewarmIfReady()
 
                             // Only retire the previous paste session once recording has actually started.
                             if AutoLearnSettings.isEnabled {
