@@ -207,8 +207,7 @@ actor AutoLearnReviewProposalStore {
                     text: source.trimmingCharacters(in: .whitespacesAndNewlines)
                         .precomposedStringWithCanonicalMapping,
                     suggestionOrder: nil, originalContext: candidate.originalText,
-                    correctedContext: candidate.correctedText,
-                    aiReviewConfigurationID: decision.aiReviewConfigurationID))
+                    correctedContext: candidate.correctedText))
             }
             // Multiple spellings corrected to one target in a single dictation
             // count once. Legacy queue entries retain candidate-based counting.

@@ -104,21 +104,8 @@ struct DictionarySettingsPanel: View {
         .sheet(item: $pendingImport) { payload in
             DictionaryImportPreviewSheet(
                 payload: payload,
-                modelContext: modelContext,
-                onComplete: { summary in
-                    pendingImport = nil
-                    showTransferAlert(
-                        title: String(localized: "Dictionary Imported"),
-                        message: summary
-                    )
-                },
-                onError: { error in
-                    pendingImport = nil
-                    showTransferAlert(
-                        title: String(localized: "Import Failed"),
-                        message: error.localizedDescription
-                    )
-                }
+                onCancel: { pendingImport = nil },
+                onImported: { _ in pendingImport = nil }
             )
         }
         .alert(item: $transferAlert) { alert in
