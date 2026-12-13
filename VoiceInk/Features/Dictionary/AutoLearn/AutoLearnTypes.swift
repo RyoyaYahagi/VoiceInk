@@ -237,7 +237,11 @@ enum AutoLearnLimits {
     static let observationDurationNanoseconds: UInt64 = 60_000_000_000
     /// 見張り中に入力欄のテキストを控え直す間隔。
     /// Web 系アプリでは確定時までに要素が読めなくなることがあるため。
-    static let snapshotSamplingIntervalNanoseconds: UInt64 = 1_000_000_000
+    static let snapshotSamplingIntervalNanoseconds: UInt64 = 500_000_000
+    /// 直前の値変化サンプリングからこの時間未満の定期ティックのみ間引く。
+    static let snapshotTimerThrottleNanoseconds: UInt64 = 250_000_000
+    /// 値変化通知の直後にプログラム的クリア（送信空欄化）を拾うための末尾確認遅延。
+    static let valueChangeTrailingSampleDelayNanoseconds: UInt64 = 250_000_000
     static let verificationDelayNanoseconds: UInt64 = 120_000_000
     /// 初回の読み取りで貼り付けが見つからないときの再試行間隔（合計約 1 秒）。
     static let captureRetryDelaysNanoseconds: [UInt64] = [150_000_000, 300_000_000, 550_000_000]

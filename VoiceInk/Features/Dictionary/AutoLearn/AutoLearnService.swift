@@ -20,9 +20,10 @@ actor AutoLearnService {
     var modelContainer: ModelContainer?
     private var appByToken: [AutoLearnPasteToken: AutoLearnAppIdentity] = [:]
     var samplingTask: Task<Void, Never>?
+    var trailingSampleTask: Task<Void, Never>?
     var valueSampleInFlight = false
     var valueSampleRequested = false
-    var refreshedByValueChangeSinceLastSample = false
+    var lastSnapshotSampleUptimeNanoseconds: UInt64 = 0
     private var deadlineTask: Task<Void, Never>?
     private var focusFinalizationTask: Task<Void, Never>?
     private var reviewTask: Task<Void, Never>?
@@ -42,9 +43,9 @@ actor AutoLearnService {
         self.reviewProposalStore = reviewProposalStore
     }
 
-    private var isEnabled: Bool { defaults.bool(forKey: AutoLearnSettings.isEnabledKey) }
+    var isEnabled: Bool { defaults.bool(forKey: AutoLearnSettings.isEnabledKey) }
     private var localMinimumCorrections: Int {
-        return AutoLearnSettings.clampedMinimumCorrections(defaults.integer(forKey: AutoLearnSettings.minimumCorrectionsKey))
+        AutoLearnSettings.minimumCorrections(in: defaults)
     }
 
     func pendingReviewState() async throws -> (count: Int, isReviewing: Bool) {
@@ -365,7 +366,10 @@ actor AutoLearnService {
         focusFinalizationTask = nil
         samplingTask?.cancel()
         samplingTask = nil
-        refreshedByValueChangeSinceLastSample = false
+        trailingSampleTask?.cancel()
+        trailingSampleTask = nil
+        valueSampleRequested = false
+        lastSnapshotSampleUptimeNanoseconds = 0
         focusObserver.stop()
         activeToken = nil
         return token
@@ -406,7 +410,11 @@ actor AutoLearnService {
             return
         }
 
-        guard !(await accessibilityRuntime.targetIsFocused(token: token)) else { return }
+        if await accessibilityRuntime.targetIsFocused(token: token) {
+            // 送信ボタン押下直後にエディタへ自動リフォーカスされる場合でも空欄化を即検知する。
+            _ = await sampleSnapshotIfActive(token: token)
+            return
+        }
         await completeSession(token: token)
     }
 

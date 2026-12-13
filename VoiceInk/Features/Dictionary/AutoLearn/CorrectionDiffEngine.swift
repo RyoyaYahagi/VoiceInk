@@ -4,7 +4,21 @@ enum CorrectionDiffEngine {
     private static let maximumWholeReplacementSegments = 4
     private static let maximumWholeReplacementCharacters = 20
 
+    struct ReplacementMatch {
+        let source: String
+        let destination: String
+        let originalText: String
+        let correctedText: String
+        let sourceRange: Range<String.Index>
+        let destinationRange: Range<String.Index>
+    }
+
     static func replacementPair(from revision: AutoLearnRevision) -> (source: String, destination: String)? {
+        guard let match = replacementMatch(from: revision) else { return nil }
+        return (match.source, match.destination)
+    }
+
+    static func replacementMatch(from revision: AutoLearnRevision) -> ReplacementMatch? {
         let original = revision.original.precomposedStringWithCanonicalMapping
         let corrected = revision.corrected.precomposedStringWithCanonicalMapping
         let originalSegments = segments(in: original)
@@ -25,13 +39,39 @@ enum CorrectionDiffEngine {
             !hunkSpansBoundary(hunk, originalSegments: originalSegments, correctedSegments: correctedSegments),
             hunk.originalRange.count <= AutoLearnLimits.maximumCandidateSegments,
             hunk.correctedRange.count <= AutoLearnLimits.maximumCandidateSegments,
+            let rawSourceRange = textRange(segments: originalSegments, segmentRange: hunk.originalRange),
+            let rawDestinationRange = textRange(segments: correctedSegments, segmentRange: hunk.correctedRange),
             let source = fragment(from: original, segments: originalSegments,
                 segmentRange: hunk.originalRange),
             let destination = fragment(from: corrected, segments: correctedSegments,
-                segmentRange: hunk.correctedRange)
+                segmentRange: hunk.correctedRange),
+            let pair = cleanedPair(source: source, destination: destination)
         else { return nil }
 
-        return cleanedPair(source: source, destination: destination)
+        let sourceRange = original.range(of: pair.source, range: rawSourceRange) ?? rawSourceRange
+        let destinationRange = corrected.range(of: pair.destination, range: rawDestinationRange) ?? rawDestinationRange
+        return ReplacementMatch(
+            source: pair.source,
+            destination: pair.destination,
+            originalText: original,
+            correctedText: corrected,
+            sourceRange: sourceRange,
+            destinationRange: destinationRange
+        )
+    }
+
+    private static func textRange(
+        segments: [TextSegment],
+        segmentRange: Range<Int>
+    ) -> Range<String.Index>? {
+        guard let firstIndex = segmentRange.first,
+            let lastIndex = segmentRange.last,
+            segments.indices.contains(firstIndex),
+            segments.indices.contains(lastIndex)
+        else {
+            return nil
+        }
+        return segments[firstIndex].range.lowerBound..<segments[lastIndex].range.upperBound
     }
 
     private struct TextSegment: Equatable {
@@ -431,29 +471,48 @@ enum CorrectionDiffEngine {
         hunks: [SegmentHunk]
     ) -> Bool {
         guard !hunks.isEmpty else { return false }
-        let changedOriginal = hunks.reduce(0) { $0 + $1.originalRange.count }
-        let changedCorrected = hunks.reduce(0) { $0 + $1.correctedRange.count }
-        let unchangedOriginal = originalSegments.count - changedOriginal
-        let unchangedCorrected = correctedSegments.count - changedCorrected
+        let contentOriginalCount = originalSegments.filter { !$0.isBoundary }.count
+        let contentCorrectedCount = correctedSegments.filter { !$0.isBoundary }.count
+        guard contentOriginalCount > 0, contentCorrectedCount > 0 else { return false }
 
-        if unchangedOriginal == 0 || unchangedCorrected == 0 {
-            let hasBoundary = originalSegments.contains(where: \.isBoundary)
-                || correctedSegments.contains(where: \.isBoundary)
-            guard !hasBoundary else { return false }
-            return originalSegments.count <= maximumWholeReplacementSegments
-                && correctedSegments.count <= maximumWholeReplacementSegments
+        let changedContentOriginal = hunks.reduce(0) { count, hunk in
+            count + originalSegments[hunk.originalRange].filter { !$0.isBoundary }.count
+        }
+        let changedContentCorrected = hunks.reduce(0) { count, hunk in
+            count + correctedSegments[hunk.correctedRange].filter { !$0.isBoundary }.count
+        }
+        let unchangedContentOriginal = contentOriginalCount - changedContentOriginal
+        let unchangedContentCorrected = contentCorrectedCount - changedContentCorrected
+
+        // Boundary punctuation (e.g. a shared trailing "。") must not count as shared content.
+        if unchangedContentOriginal == 0 || unchangedContentCorrected == 0 {
+            guard !hasNonTrailingBoundary(originalSegments),
+                !hasNonTrailingBoundary(correctedSegments)
+            else { return false }
+            return contentOriginalCount <= maximumWholeReplacementSegments
+                && contentCorrectedCount <= maximumWholeReplacementSegments
                 && original.count <= maximumWholeReplacementCharacters
                 && corrected.count <= maximumWholeReplacementCharacters
         }
 
-        // Reject long unrelated sentences that happen to share one accidental particle.
-        if max(originalSegments.count, correctedSegments.count) >= 6,
-            unchangedOriginal * 3 < originalSegments.count,
-            unchangedCorrected * 3 < correctedSegments.count
+        // Reject disproportionate rewrites where either side retains less than a third of content.
+        if max(contentOriginalCount, contentCorrectedCount) >= 6,
+            unchangedContentOriginal * 3 < contentOriginalCount
+                || unchangedContentCorrected * 3 < contentCorrectedCount
         {
             return false
         }
         return true
+    }
+
+    private static func hasNonTrailingBoundary(_ segments: [TextSegment]) -> Bool {
+        guard !segments.isEmpty else { return false }
+        for (index, segment) in segments.enumerated() where segment.isBoundary {
+            if index != segments.count - 1 {
+                return true
+            }
+        }
+        return false
     }
 
     private static func hunkSpansBoundary(
