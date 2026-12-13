@@ -76,6 +76,7 @@ class TranscriptionServiceRegistry {
     }
 
     func cleanup() async {
-        await LocalHaasRuntime.shared.shutdown()
+        // Keep the warm LocalHaas worker alive across consecutive dictations;
+        // it shuts down automatically on idle timeout, memory pressure, or app exit.
     }
 }

@@ -9,6 +9,13 @@ enum AutoLearnLocalReviewPolicy {
         let target = words(destination)
         guard !target.allSatisfy({ functionWords.contains($0) }) else { return false }
         guard let source else { return true }
+        let originalText = normalized(source)
+        let targetText = normalized(destination)
+        if targetText.count == 1 && originalText.count >= 2
+            && (originalText.hasPrefix(targetText) || originalText.hasSuffix(targetText))
+        {
+            return false
+        }
         let original = words(source)
         guard original.count == target.count, original != target else {
             return !isInformalContractionExpansion(original, target)

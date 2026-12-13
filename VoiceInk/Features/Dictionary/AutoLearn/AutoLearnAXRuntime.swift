@@ -104,6 +104,20 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
         }
     }
 
+    /// Backspace 長押し等で貼り付け文を全消しした直前の残り接頭辞を、
+    /// チャット送信後の空欄と区別して破棄すべきか判定する。
+    static func shouldDiscardLastReadableTextOnBlank(
+        lastReadableText: String,
+        baselineFieldText: String
+    ) -> Bool {
+        let last = AutoLearnTextNormalizer.accessibilityComparable(lastReadableText)
+        let baseline = AutoLearnTextNormalizer.accessibilityComparable(baselineFieldText)
+        guard !last.isEmpty, last.count < baseline.count, baseline.hasPrefix(last) else {
+            return false
+        }
+        return last.count <= 2 || last.count * 2 <= baseline.count
+    }
+
     /// 見張り中に定期的に呼び、読めた入力欄のテキストを控えておく。
     func refreshSnapshot(token: AutoLearnPasteToken) async {
         await perform { [self] in
@@ -111,7 +125,19 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
             let value = textReader.textValue(from: active.targetElement)
             // チャット系の入力欄は送信すると空になる。空の値で上書きすると
             // 送信直前の修正後テキストを失うため、空でない値だけを控える。
-            if let value, !isBlank(value.text) { active.lastReadableText = value.text }
+            // ただし Backspace 長押し等で全消しされた場合は直前の残り接頭辞を破棄する。
+            if let value {
+                if !isBlank(value.text) {
+                    active.lastReadableText = value.text
+                } else if let lastReadableText = active.lastReadableText,
+                    Self.shouldDiscardLastReadableTextOnBlank(
+                        lastReadableText: lastReadableText,
+                        baselineFieldText: active.baselineFieldText
+                    )
+                {
+                    active.lastReadableText = nil
+                }
+            }
             session = active
         }
     }

@@ -17,6 +17,7 @@ final class CancelledDownloadProtocol: URLProtocol {
 @main
 struct LocalHaasRuntimeTests {
     @MainActor static func main() async throws {
+        setbuf(stdout, nil)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("haas-unit-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -122,17 +123,26 @@ struct LocalHaasRuntimeTests {
         // Verify LocalHaasWorker streams progress events and recovers partial text on mid-stream crash
         let fakeWorkerScript = root.appendingPathComponent("fake_progress_worker.py")
         let fakeScriptBody = """
-import json, sys
-for line in sys.stdin:
+import json, os, sys, time
+pid = os.getpid()
+def emit(obj):
+    sys.stdout.buffer.write((json.dumps(obj, ensure_ascii=False) + "\\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
     req = json.loads(line)
     audio = req["audio"]
     rid = req["id"]
     if audio.endswith("ok.wav"):
-        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 2, "processed_sec": 25.0, "total_sec": 50.0, "elapsed_sec": 2.0, "chunk_text": "一段落"}, ensure_ascii=False), flush=True)
-        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 2, "chunk_count": 2, "processed_sec": 50.0, "total_sec": 50.0, "elapsed_sec": 4.0, "chunk_text": "二段落"}, ensure_ascii=False), flush=True)
-        print(json.dumps({"id": rid, "text": "一段落二段落。", "punctuation": "applied"}, ensure_ascii=False), flush=True)
+        emit({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 2, "processed_sec": 25.0, "total_sec": 50.0, "elapsed_sec": 2.0, "chunk_text": "一段落"})
+        emit({"id": rid, "type": "progress", "chunk_index": 2, "chunk_count": 2, "processed_sec": 50.0, "total_sec": 50.0, "elapsed_sec": 4.0, "chunk_text": "二段落"})
+        emit({"id": rid, "text": "一段落二段落。", "punctuation": "applied", "pid": pid})
+    elif audio.endswith("hang.wav"):
+        time.sleep(30)
     elif audio.endswith("crash.wav"):
-        print(json.dumps({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 3, "processed_sec": 25.0, "total_sec": 75.0, "elapsed_sec": 2.0, "chunk_text": "途中までの結果"}, ensure_ascii=False), flush=True)
+        emit({"id": rid, "type": "progress", "chunk_index": 1, "chunk_count": 3, "processed_sec": 25.0, "total_sec": 75.0, "elapsed_sec": 2.0, "chunk_text": "途中までの結果"})
         sys.exit(1)
 """
         try fakeScriptBody.write(to: fakeWorkerScript, atomically: true, encoding: .utf8)
@@ -157,6 +167,62 @@ for line in sys.stdin:
         precondition(box.items.count == 2 && box.items[0].percentCompleted == 50 && box.items[1].percentCompleted == 100)
         precondition(String(data: okData, encoding: .utf8)?.contains("一段落二段落。") == true)
         print("PASS: worker streams progress events before returning final result")
+
+        // Back-to-back dictations must reuse the same warm worker process without cold restart.
+        struct PidResponse: Decodable { let pid: Int }
+        let firstPid = try JSONDecoder().decode(PidResponse.self, from: okData).pid
+        let secondOkData = try await progressWorker.transcribe(
+            audioURL: root.appendingPathComponent("ok.wav"),
+            timeout: 10
+        )
+        let secondPid = try JSONDecoder().decode(PidResponse.self, from: secondOkData).pid
+        precondition(firstPid == secondPid, "Warm worker must be reused across back-to-back dictations")
+        print("PASS: warm worker stays alive across back-to-back dictations (pid=\(firstPid))")
+
+        // Cancellation of a blocked worker request must resolve promptly and unblock the next request.
+        let cancelStart = Date()
+        let hangingCancel = Task {
+            try await progressWorker.transcribe(
+                audioURL: root.appendingPathComponent("hang.wav"),
+                timeout: 30
+            )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        hangingCancel.cancel()
+        do {
+            _ = try await hangingCancel.value
+            fatalError("Cancelled worker request must fail")
+        } catch is CancellationError {
+            let elapsed = Date().timeIntervalSince(cancelStart)
+            precondition(elapsed < 3.0, "Cancelled worker request took too long to resolve: \(elapsed)s")
+            print("PASS: blocked worker request resolves immediately on cancellation (\(String(format: "%.2f", elapsed))s)")
+        }
+        let afterCancelData = try await progressWorker.transcribe(
+            audioURL: root.appendingPathComponent("ok.wav"),
+            timeout: 10
+        )
+        precondition(String(data: afterCancelData, encoding: .utf8)?.contains("一段落二段落。") == true)
+        print("PASS: worker accepts next request immediately after cancellation")
+
+        // Timeout of a blocked worker request must resolve promptly and unblock the next request.
+        let timeoutStart = Date()
+        do {
+            _ = try await progressWorker.transcribe(
+                audioURL: root.appendingPathComponent("hang.wav"),
+                timeout: 1
+            )
+            fatalError("Timed-out worker request must fail")
+        } catch let error as URLError where error.code == .timedOut {
+            let elapsed = Date().timeIntervalSince(timeoutStart)
+            precondition(elapsed < 4.0, "Timed-out worker request took too long to resolve: \(elapsed)s")
+            print("PASS: blocked worker request resolves promptly on timeout (\(String(format: "%.2f", elapsed))s)")
+        }
+        let afterTimeoutData = try await progressWorker.transcribe(
+            audioURL: root.appendingPathComponent("ok.wav"),
+            timeout: 10
+        )
+        precondition(String(data: afterTimeoutData, encoding: .utf8)?.contains("一段落二段落。") == true)
+        print("PASS: worker accepts next request immediately after timeout")
 
         do {
             _ = try await progressWorker.transcribe(
