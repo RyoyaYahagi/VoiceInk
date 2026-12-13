@@ -3,6 +3,67 @@ import Foundation
 import OSLog
 
 final class AutoLearnAXRuntime: @unchecked Sendable {
+    struct SnapshotState {
+        let baselineFieldText: String
+        private(set) var lastReadableText: String?
+        private(set) var isLockedAfterBlank = false
+
+        init(baselineFieldText: String) {
+            self.baselineFieldText = baselineFieldText
+            self.lastReadableText = baselineFieldText
+        }
+
+        // Chat editors clear the field on send; locking on the first blank prevents
+        // a subsequent message typed into the same field from overwriting this session.
+        @discardableResult
+        mutating func recordObservedFieldText(_ text: String?) -> Bool {
+            guard !isLockedAfterBlank, let text else { return false }
+            if !AutoLearnTextNormalizer.isBlank(text) {
+                lastReadableText = text
+                return false
+            }
+            isLockedAfterBlank = true
+            if let lastReadableText,
+                AutoLearnAXRuntime.shouldDiscardLastReadableTextOnBlank(
+                    lastReadableText: lastReadableText,
+                    baselineFieldText: baselineFieldText
+                )
+            {
+                self.lastReadableText = nil
+            }
+            return true
+        }
+
+        func resolveFinalFieldText(
+            currentFieldText: String?
+        ) -> (text: String, recoveredFromCache: Bool)? {
+            if isLockedAfterBlank {
+                if let lastReadableText, !AutoLearnTextNormalizer.isBlank(lastReadableText) {
+                    return (lastReadableText, true)
+                }
+                return ("", false)
+            }
+            if let currentFieldText, !AutoLearnTextNormalizer.isBlank(currentFieldText) {
+                return (currentFieldText, false)
+            }
+            if let lastReadableText, !AutoLearnTextNormalizer.isBlank(lastReadableText) {
+                if currentFieldText != nil,
+                    AutoLearnAXRuntime.shouldDiscardLastReadableTextOnBlank(
+                        lastReadableText: lastReadableText,
+                        baselineFieldText: baselineFieldText
+                    )
+                {
+                    return ("", false)
+                }
+                return (lastReadableText, true)
+            }
+            if let currentFieldText {
+                return (currentFieldText, false)
+            }
+            return nil
+        }
+    }
+
     private struct Session {
         let token: AutoLearnPasteToken
         let appElement: AXUIElement
@@ -10,10 +71,7 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
         let baselineFieldText: String
         let pastedRange: NSRange
         let pastedText: String
-        /// 見張り中に最後まで読めていた入力欄のテキスト。
-        /// Web 系アプリでは確定時までに要素が作り直されて読めなくなることがあるため、
-        /// 読めた時点の値を残しておき、確定時の代わりに使う。
-        var lastReadableText: String?
+        var snapshotState: SnapshotState
     }
 
     private let queue = DispatchQueue(label: "com.prakashjoshipax.voiceink.auto-learn.accessibility")
@@ -95,7 +153,7 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
                 baselineFieldText: fieldText,
                 pastedRange: pastedRange,
                 pastedText: observedPastedText,
-                lastReadableText: fieldText
+                snapshotState: SnapshotState(baselineFieldText: fieldText)
             )
             logger.notice(
                 "Auto Learn observation armed fieldChars=\(fieldText.utf16.count, privacy: .public) pastedChars=\(observedPastedText.count, privacy: .public) focusSource=\(reading.focusSource, privacy: .public) textSource=\(reading.source, privacy: .public)"
@@ -119,26 +177,15 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
     }
 
     /// 見張り中に定期的に呼び、読めた入力欄のテキストを控えておく。
-    func refreshSnapshot(token: AutoLearnPasteToken) async {
+    /// 送信等で入力欄が初めて空欄になってロックされた場合は true を返す。
+    @discardableResult
+    func refreshSnapshot(token: AutoLearnPasteToken) async -> Bool {
         await perform { [self] in
-            guard var active = session, active.token == token else { return }
+            guard var active = session, active.token == token else { return false }
             let value = textReader.textValue(from: active.targetElement)
-            // チャット系の入力欄は送信すると空になる。空の値で上書きすると
-            // 送信直前の修正後テキストを失うため、空でない値だけを控える。
-            // ただし Backspace 長押し等で全消しされた場合は直前の残り接頭辞を破棄する。
-            if let value {
-                if !isBlank(value.text) {
-                    active.lastReadableText = value.text
-                } else if let lastReadableText = active.lastReadableText,
-                    Self.shouldDiscardLastReadableTextOnBlank(
-                        lastReadableText: lastReadableText,
-                        baselineFieldText: active.baselineFieldText
-                    )
-                {
-                    active.lastReadableText = nil
-                }
-            }
+            let didLockAfterBlank = active.snapshotState.recordObservedFieldText(value?.text)
             session = active
+            return didLockAfterBlank
         }
     }
 
@@ -152,20 +199,21 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
 
             defer { textReader.restoreWebAccessibility(processID: AXProcessID(active.appElement), appElement: active.appElement) }
             let finalTextValue = textReader.textValue(from: active.targetElement)
-            let finalFieldText: String
-            if let finalTextValue, !isBlank(finalTextValue.text) {
-                finalFieldText = finalTextValue.text
-            } else if let lastReadableText = active.lastReadableText, !isBlank(lastReadableText) {
-                logger.notice(
-                    "Auto Learn snapshot recovered from the last readable value finalState=\(finalTextValue == nil ? "unreadable" : "blank", privacy: .public)"
-                )
-                finalFieldText = lastReadableText
-            } else if let finalTextValue {
-                finalFieldText = finalTextValue.text
-            } else {
+            guard let resolved = active.snapshotState.resolveFinalFieldText(
+                currentFieldText: finalTextValue?.text
+            ) else {
                 logger.notice("Auto Learn snapshot skipped: target text unreadable")
                 return .skipped("target-text-unreadable")
             }
+            if resolved.recoveredFromCache {
+                let finalState = active.snapshotState.isLockedAfterBlank
+                    ? "locked-after-blank"
+                    : (finalTextValue == nil ? "unreadable" : "blank")
+                logger.notice(
+                    "Auto Learn snapshot recovered from the last readable value finalState=\(finalState, privacy: .public)"
+                )
+            }
+            let finalFieldText = resolved.text
             guard finalFieldText.utf16.count <= AccessibilityTextReader.maximumFieldUTF16Length else {
                 logger.notice("Auto Learn snapshot skipped: field too large")
                 return .skipped("field-too-large")
@@ -204,10 +252,6 @@ final class AutoLearnAXRuntime: @unchecked Sendable {
             }
             session = nil
         }
-    }
-
-    private func isBlank(_ text: String) -> Bool {
-        AutoLearnTextNormalizer.isBlank(text)
     }
 
     private func AXProcessID(_ element: AXUIElement) -> pid_t {

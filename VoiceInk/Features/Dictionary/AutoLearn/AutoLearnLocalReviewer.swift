@@ -41,6 +41,10 @@ enum AutoLearnLocalReviewPolicy {
         return matches(contraction: first, expansion: second) || matches(contraction: second, expansion: first)
     }
 
+    private static let clauseBoundaryPunctuation: Set<Character> = [
+        ",", "、", "。", "？", "！", "?", "!",
+    ]
+
     static func fitsLimits(source: String?, destination: String) -> Bool {
         let target = normalized(destination)
         let original = source.map(normalized)
@@ -49,10 +53,11 @@ enum AutoLearnLocalReviewPolicy {
             !term.isEmpty && term.count <= AutoLearnLimits.maximumCandidateCharacters
                 && term.split(whereSeparator: \.isWhitespace).count <= maximumWords
                 && term.contains(where: \.isLetter)
+                && !term.contains(where: { clauseBoundaryPunctuation.contains($0) })
                 && !term.unicodeScalars.contains {
                     CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
                 }
-        } && original?.contains(",") != true && original != target
+        } && original != target
     }
 
     private static let functionWords = Set("""

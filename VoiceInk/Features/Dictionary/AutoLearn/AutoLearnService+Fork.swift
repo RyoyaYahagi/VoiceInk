@@ -121,15 +121,20 @@ extension AutoLearnService {
             refreshedByValueChangeSinceLastSample = false
             return true
         }
-        await accessibilityRuntime.refreshSnapshot(token: token)
-        return true
+        return await sampleSnapshotIfActive(token: token)
     }
 
     /// 1 回分の読み直し。セッションが続いていれば true を返す。
     func sampleSnapshotIfActive(token: AutoLearnPasteToken) async -> Bool {
         guard activeToken == token, AutoLearnSettings.isEnabled else { return false }
-        await accessibilityRuntime.refreshSnapshot(token: token)
-        return true
+        let didLockAfterBlank = await accessibilityRuntime.refreshSnapshot(token: token)
+        if didLockAfterBlank {
+            // Finalize immediately once a chat send clears the field so later messages
+            // cannot linger under this session's 60-second observation window.
+            await completeSession(token: token)
+            return false
+        }
+        return activeToken == token
     }
 
     func recordFieldReadFailureIfNeeded(snapshot: AutoLearnSnapshotOutcome, app identity: AutoLearnAppIdentity?) async {
