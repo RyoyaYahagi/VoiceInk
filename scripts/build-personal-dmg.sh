@@ -131,7 +131,6 @@ codesign --verify --deep --strict --verbose=2 "$APP"
 echo "Preparing dependency notices and corresponding sources..."
 python3 "$SCRIPT_DIR/prepare-distribution.py" \
     --source-packages "$DERIVED/SourcePackages/checkouts" \
-    --whisper-source "${VOICEINK_WHISPER_SOURCE:-$HOME/VoiceInk-Dependencies/whisper.cpp}" \
     --cache "${VOICEINK_DISTRIBUTION_CACHE:-$OUTPUT_DIR/source-cache}" \
     --output "$OUTPUT_DIR/distribution" --app "$APP"
 

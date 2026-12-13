@@ -52,7 +52,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def build(root, checkouts, whisper, cache, output, app, extra_sources=None):
+def build(root, checkouts, cache, output, app, extra_sources=None):
     extra_sources = extra_sources or {}
     if git(root, 'status', '--porcelain', '--untracked-files=no'):
         raise RuntimeError('Commit tracked changes before preparing a distribution')
@@ -85,7 +85,7 @@ def build(root, checkouts, whisper, cache, output, app, extra_sources=None):
         for name, info in catalog.items():
             if info.get('license_only'):
                 continue
-            repo = whisper if name == 'whisper' else extra_sources.get(name, cache / name)
+            repo = extra_sources.get(name, cache / name)
             if not repo.exists():
                 subprocess.run(['git', 'clone', '--filter=blob:none', '--no-checkout', info['url'], str(repo)], check=True)
                 subprocess.run(['git', '-C', str(repo), 'checkout', '--detach', info['revision']], check=True)
@@ -124,20 +124,6 @@ def build(root, checkouts, whisper, cache, output, app, extra_sources=None):
             if not notice_paths:
                 raise RuntimeError('No license or notice files found: ' + name)
             records.append(dict(name=name, source=url, revision=revision, notices=notice_paths, omitted_test_fixtures=excluded))
-        silero = catalog['silero-vad']
-        silero_license = cache / 'silero-vad-LICENSE'
-        if not silero_license.exists():
-            subprocess.run(['curl', '-fL', '--max-time', '60',
-                'https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/LICENSE', '-o', str(silero_license)], check=True)
-        if 'MIT License' not in silero_license.read_text():
-            raise RuntimeError('Invalid Silero license document')
-        (licenses / 'silero-vad').mkdir(exist_ok=True)
-        shutil.copy2(silero_license, licenses / 'silero-vad/LICENSE')
-        models = list(app.rglob('ggml-silero-v5.1.2.bin'))
-        if len(models) != 1:
-            raise RuntimeError('Expected exactly one bundled Silero model')
-        records.append(dict(name='silero-vad', source=silero['url'], revision=silero['revision'],
-            model_sha256=sha256(models[0]), notices=['silero-vad/LICENSE']))
         runtime = app / 'Contents/Resources/LocalHaas'
         if not (runtime / 'runtime.json').exists():
             raise RuntimeError('Bundled HaaS runtime missing from distribution')
@@ -153,7 +139,7 @@ def build(root, checkouts, whisper, cache, output, app, extra_sources=None):
             excluded_models=['HaaS-ja', 'Horizon'], platform='Apple Silicon / macOS 15+')
         (output / 'DEPENDENCIES.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2)+'\n')
         (stage / 'DEPENDENCIES.json').write_text((output / 'DEPENDENCIES.json').read_text())
-        instructions = '''# 対応ソースとビルド手順\n\nSources/VoiceInkがこの配布のアプリ本体、他のディレクトリが依存物の固定ソースです。\n各リビジョンはDEPENDENCIES.jsonに記録しています。Swiftのサブモジュールも含みます。\nSparkleのTests/Resourcesにある既成のテスト用アプリ・インストーラー等は、配布アプリのビルドに不要なため除外します。\nこのテスト用配布物はDEPENDENCIES.jsonのSparkleの出所とリビジョンから入手できます。\nライブラリ本体、ビルド手順、テストのソースコード、ライセンス原文は保持します。\n\nアプリのビルドはSources/VoiceInk/README.mdとBUILDING.mdを参照してください。\nXcode・macOS SDK・署名用証明書は別途用意します。個人の秘密鍵は含めません。\n\nネイティブ依存物:\n- Sources/whisper: ./build-xcframework.sh でWhisperをビルドします。\n- Sources/transcribe: TRANSCRIBE_XCFRAMEWORK_SLICES=macos ./scripts/ci/build_xcframework.sh\n- Sources/nemo: ./build-xcframework.sh。Rustターゲットの導入は同スクリプトを参照します。\nCargo.lockに従うRust依存ソースは各ディレクトリのvendorへ収録し、.cargo/config.tomlで参照します。\nSPMラッパーの元のバイナリURL・チェックサムはPackage.swiftに残っています。\n再生成したXCFrameworkを使う場合は、対応するbinaryTargetをローカルパスへ変更します。\nほかのSwift依存物はSources以下のPackage.swiftとロック済みリビジョンを参照してください。\n\nHaaS/Horizonの実行環境はアプリに同梱し、モデルは初回に取得します。Silero VADの重みはアプリに同梱しています。\n各プロジェクトのライセンス・著作権表示は元のソースとDMGのLicensesに保持しています。\n'''
+        instructions = '''# 対応ソースとビルド手順\n\nSources/VoiceInkがこの配布のアプリ本体、他のディレクトリが依存物の固定ソースです。\n各リビジョンはDEPENDENCIES.jsonに記録しています。Swiftのサブモジュールも含みます。\nSparkleのTests/Resourcesにある既成のテスト用アプリ・インストーラー等は、配布アプリのビルドに不要なため除外します。\nこのテスト用配布物はDEPENDENCIES.jsonのSparkleの出所とリビジョンから入手できます。\nライブラリ本体、ビルド手順、テストのソースコード、ライセンス原文は保持します。\n\nアプリのビルドはSources/VoiceInk/README.mdとBUILDING.mdを参照してください。\nXcode・macOS SDK・署名用証明書は別途用意します。個人の秘密鍵は含めません。\n\nネイティブ依存物:\n- Sources/transcribe: TRANSCRIBE_XCFRAMEWORK_SLICES=macos ./scripts/ci/build_xcframework.sh\n- Sources/nemo: ./build-xcframework.sh。Rustターゲットの導入は同スクリプトを参照します。\nCargo.lockに従うRust依存ソースは各ディレクトリのvendorへ収録し、.cargo/config.tomlで参照します。\nSPMラッパーの元のバイナリURL・チェックサムはPackage.swiftに残っています。\n再生成したXCFrameworkを使う場合は、対応するbinaryTargetをローカルパスへ変更します。\nほかのSwift依存物はSources以下のPackage.swiftとロック済みリビジョンを参照してください。\n\nHaaS/Horizonの実行環境はアプリに同梱し、モデルは初回に取得します。\n各プロジェクトのライセンス・著作権表示は元のソースとDMGのLicensesに保持しています。\n'''
         (stage / 'ソースの利用方法.md').write_text(instructions)
         archive = output / 'CorrespondingSource.tar.gz'
         with tarfile.open(archive, 'w:gz') as tar:
@@ -162,7 +148,7 @@ def build(root, checkouts, whisper, cache, output, app, extra_sources=None):
         text = ['# 第三者ソフトウェアとモデルの告知\n',
             'ライセンス・著作権表示はLicenses内の原文を参照してください。',
             '対応ソースは同梱のCorrespondingSource.tar.gzにあります。',
-            'HaaS/Horizonの実行環境を同梱し、モデルは初回に取得します。Silero VADはMITライセンスのモデルを同梱します。\n']
+            'HaaS/Horizonの実行環境を同梱し、モデルは初回に取得します。\n']
         for record in records:
             text += ['## '+record['name'], '出所: '+record['source'], 'リビジョン: `'+record['revision']+'`',
                      '原文: '+', '.join('`Licenses/'+p+'`' for p in record['notices'])+'\n']
@@ -191,11 +177,10 @@ if __name__ == '__main__':
         raise SystemExit('Python 3.12以降が必要です')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-packages', type=Path, required=True)
-    parser.add_argument('--whisper-source', type=Path, required=True)
     parser.add_argument('--cache', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--app', type=Path, required=True)
     parser.add_argument('--extra-source', action='append', default=[], metavar='NAME=PATH')
     args = parser.parse_args()
-    build(Path(__file__).resolve().parents[1], args.source_packages, args.whisper_source,
+    build(Path(__file__).resolve().parents[1], args.source_packages,
           args.cache, args.output, args.app, {k: Path(v) for k, v in (x.split('=', 1) for x in args.extra_source)})

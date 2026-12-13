@@ -40,7 +40,7 @@ Source archive: https://github.com/RyoyaYahagi/VoiceInk/archive/$COMMIT.tar.gz
 対応ソースと依存ソース: CorrespondingSource.tar.gz
 依存物のライセンス原文: Licenses
 詳しい案内: ソースの利用方法.md、第三者ソフトウェアの告知.md
-HaaS/Horizonの実行環境は同梱し、モデルは初回に取得します。Silero VADモデルは同梱します。
+HaaS/Horizonの実行環境は同梱し、モデルは初回に取得します。
 SOURCE
 xattr -cr "$STAGE/VoiceInk.app"
 ln -s /Applications "$STAGE/Applications"

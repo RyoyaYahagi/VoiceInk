@@ -74,6 +74,24 @@ class SimplificationContractTests(unittest.TestCase):
         for pkg in ("Sparkle", "LLMkit", "FluidAudio", "TranscribeCpp", "ZIPFoundation", "VoiceInkRefineXPC"):
             self.assertNotIn(pkg, pbxproj, f"Removed dependency {pkg} still referenced in project.pbxproj")
 
+    def test_no_whisper_or_silero_vad_dependency(self):
+        removed_paths = [
+            VOICEINK_DIR / "Infrastructure" / "Providers" / "Transcription" / "Whisper" / "VADModelManager.swift",
+            VOICEINK_DIR / "Resources" / "models" / "ggml-silero-v5.1.2.bin",
+        ]
+        for path in removed_paths:
+            self.assertFalse(path.exists(), f"Should be removed: {path.relative_to(REPO_ROOT)}")
+
+        pbxproj_lower = PBXPROJ.read_text(encoding="utf-8").lower()
+        self.assertNotIn("whisper", pbxproj_lower, "whisper dependency still referenced in project.pbxproj")
+
+        for swift_file in iter_swift_files():
+            text = swift_file.read_text(encoding="utf-8")
+            self.assertNotIn("import whisper", text, f"import whisper still present in {swift_file.relative_to(REPO_ROOT)}")
+
+        makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertNotIn("whisper.xcframework", makefile, "whisper.xcframework still referenced in Makefile")
+
     def test_no_autolearn_ai_reviewer(self):
         self.assertFalse(
             (VOICEINK_DIR / "Features" / "Dictionary" / "AutoLearn" / "AutoLearnAIReviewer.swift").exists()

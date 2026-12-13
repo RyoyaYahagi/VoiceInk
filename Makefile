@@ -1,13 +1,11 @@
 # Define a directory for dependencies in the user's home folder
 DEPS_DIR := $(HOME)/VoiceInk-Dependencies
-WHISPER_CPP_DIR := $(DEPS_DIR)/whisper.cpp
-FRAMEWORK_PATH := $(WHISPER_CPP_DIR)/build-apple/whisper.xcframework
 LOCAL_DERIVED_DATA := $(CURDIR)/.local-build
 LOCAL_CODESIGN_IDENTITY ?= Apple Development
 APP_OUTPUT_DIR ?= $(HOME)/Downloads
 RUN_APP_NAME ?= VoiceInk
 
-.PHONY: all clean whisper setup build local check healthcheck help dev run release-setup personal-dmg package-dmg test test-offline test-python
+.PHONY: all clean setup build local check healthcheck help dev run release-setup personal-dmg package-dmg test test-offline test-python
 
 # Default target
 all: check build
@@ -31,23 +29,7 @@ healthcheck: check
 local-haas-runtime:
 	python3 scripts/prepare-local-haas-runtime.py
 
-whisper:
-	@mkdir -p $(DEPS_DIR)
-	@if [ ! -d "$(FRAMEWORK_PATH)" ]; then \
-		echo "Building whisper.xcframework in $(DEPS_DIR)..."; \
-		if [ ! -d "$(WHISPER_CPP_DIR)" ]; then \
-			git clone https://github.com/ggerganov/whisper.cpp.git $(WHISPER_CPP_DIR); \
-		else \
-			(cd $(WHISPER_CPP_DIR) && git pull); \
-		fi; \
-		cd $(WHISPER_CPP_DIR) && ./build-xcframework.sh; \
-	else \
-		echo "whisper.xcframework already built in $(DEPS_DIR), skipping build"; \
-	fi
-
-setup: whisper local-haas-runtime
-	@echo "Whisper framework is ready at $(FRAMEWORK_PATH)"
-	@echo "Please ensure your Xcode project references the framework from this new location."
+setup: local-haas-runtime
 
 build: setup
 	xcodebuild -project VoiceInk.xcodeproj -scheme VoiceInk -configuration Debug CODE_SIGN_IDENTITY="" \
@@ -128,6 +110,7 @@ OFFLINE_SWIFT_TESTS := \
 	Tests/run-local-haas-defaults-tests.sh \
 	Tests/run-local-haas-runtime-tests.sh \
 	Tests/run-output-filter-tests.sh \
+	Tests/run-recording-speech-gate-tests.sh \
 	Tests/run-reliability-tests.sh
 
 test-python:
@@ -152,8 +135,7 @@ clean:
 help:
 	@echo "Available targets:"
 	@echo "  check/healthcheck  Check if required CLI tools are installed"
-	@echo "  whisper            Clone and build whisper.cpp XCFramework"
-	@echo "  setup              Copy whisper XCFramework to VoiceInk project"
+	@echo "  setup              Prepare local HaaS runtime dependencies"
 	@echo "  build              Build the VoiceInk Xcode project"
 	@echo "  local              Build locally with automatic Apple Development signing"
 	@echo "    LOCAL_CODESIGN_IDENTITY=<SHA or name> selects a signing identity"

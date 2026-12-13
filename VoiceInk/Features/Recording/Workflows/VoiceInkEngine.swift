@@ -51,7 +51,6 @@ class VoiceInkEngine: NSObject, ObservableObject {
         super.init()
 
         createRecordingsDirectoryIfNeeded()
-        // Warm one unused Silero VAD context before the first recording starts.
         RecordingSpeechGate.preload()
     }
 
