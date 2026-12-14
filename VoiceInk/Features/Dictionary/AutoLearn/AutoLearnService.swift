@@ -24,6 +24,7 @@ actor AutoLearnService {
     var valueSampleInFlight = false
     var valueSampleRequested = false
     var lastSnapshotSampleUptimeNanoseconds: UInt64 = 0
+    var captureFailureNoticeGate = AutoLearnCaptureFailureNoticeGate()
     private var deadlineTask: Task<Void, Never>?
     private var focusFinalizationTask: Task<Void, Never>?
     private var reviewTask: Task<Void, Never>?

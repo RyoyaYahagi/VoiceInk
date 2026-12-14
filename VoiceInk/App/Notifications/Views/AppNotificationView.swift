@@ -73,11 +73,13 @@ struct AppNotificationView: View {
 
                 Button(action: onClose) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.white.opacity(0.6))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(PlainButtonStyle())
-                .frame(width: 16, height: 16)
+                .accessibilityLabel("閉じる")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -112,6 +114,7 @@ struct AppNotificationView: View {
             // Subtle inner border
             RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5)
+                .allowsHitTesting(false)
         )
         .overlay(
             VStack {
@@ -125,6 +128,7 @@ struct AppNotificationView: View {
                 .frame(height: 2)
             }
             .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous))
+            .allowsHitTesting(false)
         )
         .onAppear {
             startProgressTimer()
@@ -132,12 +136,7 @@ struct AppNotificationView: View {
         .onDisappear {
             timer?.invalidate()
         }
-        .onTapGesture {
-            if let onTap = onTap {
-                onTap()
-                onClose()
-            }
-        }
+        .modifier(OptionalTapGestureModifier(onTap: onTap, onClose: onClose))
     }
 
     private func startProgressTimer() {
@@ -152,6 +151,23 @@ struct AppNotificationView: View {
                 timer?.invalidate()
                 timer = nil
             }
+        }
+    }
+}
+
+private struct OptionalTapGestureModifier: ViewModifier {
+    let onTap: (() -> Void)?
+    let onClose: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let onTap {
+            content.onTapGesture {
+                onTap()
+                onClose()
+            }
+        } else {
+            content
         }
     }
 }

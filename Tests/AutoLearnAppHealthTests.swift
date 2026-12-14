@@ -40,5 +40,44 @@ struct AutoLearnAppHealthTests {
         let decoded = try JSONDecoder().decode(AutoLearnAppHealthRecord.self, from: JSONEncoder().encode(muse))
         require(decoded == muse, "record must round-trip through storage")
         print("PASS health records round-trip through storage")
+
+        var gate = AutoLearnCaptureFailureNoticeGate()
+        require(
+            !gate.shouldNotify(reason: "target-is-voiceink", appID: "com.example.chat", health: .healthy),
+            "non-health reasons must not show the unsupported-field banner"
+        )
+        require(
+            !gate.shouldNotify(reason: "accessibility-not-trusted", appID: "com.example.chat", health: .healthy),
+            "permission reasons must not show the unsupported-field banner"
+        )
+        require(
+            gate.shouldNotify(reason: "focused-text-reading-unavailable", appID: "com.example.chat", health: .healthy),
+            "first unsupported-field failure for an app should notify once"
+        )
+        require(
+            !gate.shouldNotify(reason: "focused-text-reading-unavailable", appID: "com.example.chat", health: .neverWorked(failures: 3)),
+            "repeated unsupported-field failures for the same app must be suppressed"
+        )
+        require(
+            gate.shouldNotify(reason: "pasted-range-invalid", appID: "com.example.other", health: .healthy),
+            "different app should still be allowed one notice"
+        )
+        require(
+            gate.shouldNotify(
+                reason: "focused-text-reading-unavailable",
+                appID: "com.example.chat",
+                health: .stoppedWorking(failures: 3, previousVersion: "1.0", currentVersion: "2.0")
+            ),
+            "transition to stoppedWorking should notify once"
+        )
+        require(
+            !gate.shouldNotify(
+                reason: "focused-text-reading-unavailable",
+                appID: "com.example.chat",
+                health: .stoppedWorking(failures: 4, previousVersion: "1.0", currentVersion: "2.0")
+            ),
+            "repeated stoppedWorking notices for the same app must be suppressed"
+        )
+        print("PASS capture failure notice gate deduplicates per app and ignores non-health reasons")
     }
 }
